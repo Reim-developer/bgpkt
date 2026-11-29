@@ -782,19 +782,25 @@ static uint8_t flowspec_numeric_len_code(uint64_t value) {
 }
 
 /* Validate one FlowSpec component for a builder: the type is known,
- * a prefix is IPv4 with a valid length and no trailing bits, and an
- * op list is non-empty. */
+ * a prefix is IPv4 (or IPv6, RFC 8956) with a valid length and no
+ * trailing bits, and an op list is non-empty. */
 static bgpkt_error flowspec_component_validate(
     const bgpkt_flowspec_component *c) {
     if (c->type == 1 || c->type == 2) {
-        bgpkt_prefix prefix;
         if (c->prefix_is_v6) {
-            return BGPKT_ERR_BAD_ATTRIBUTE;
+            bgpkt_prefix6 prefix6;
+            memset(&prefix6, 0, sizeof(prefix6));
+            memcpy(prefix6.addr, c->prefix_addr, 16);
+            prefix6.len = c->prefix_len;
+            return bgpkt_prefix6_validate(&prefix6);
         }
-        memset(&prefix, 0, sizeof(prefix));
-        memcpy(prefix.addr, c->prefix_addr, 4);
-        prefix.len = c->prefix_len;
-        return bgpkt_prefix_validate(&prefix);
+        {
+            bgpkt_prefix prefix;
+            memset(&prefix, 0, sizeof(prefix));
+            memcpy(prefix.addr, c->prefix_addr, 4);
+            prefix.len = c->prefix_len;
+            return bgpkt_prefix_validate(&prefix);
+        }
     }
     if (flowspec_is_numeric_type(c->type)) {
         if (c->numeric_count == 0 || c->numeric == NULL) {
@@ -825,12 +831,16 @@ static size_t flowspec_bitmask_wire_len(
 }
 
 /* Wire length of one component, excluding no length prefix:
- * type byte + payload. */
+ * type byte + payload. A prefix is a length byte + address bytes
+ * (IPv4), or length + offset + address bytes (IPv6, RFC 8956). */
 static size_t flowspec_component_wire_len(
     const bgpkt_flowspec_component *c) {
     size_t len = 1;
     size_t i;
     if (c->type == 1 || c->type == 2) {
+        if (c->prefix_is_v6) {
+            return 1 + 1 + 1 + (c->prefix_len + 7) / 8;
+        }
         return 1 + 1 + (c->prefix_len + 7) / 8;
     }
     for (i = 0; i < c->numeric_count; i++) {
@@ -965,8 +975,14 @@ static size_t flowspec_put_rule(uint8_t *value, size_t pos,
         if (c->type == 1 || c->type == 2) {
             size_t byte_count = (c->prefix_len + 7) / 8;
             value[pos] = c->prefix_len;
-            memcpy(value + pos + 1, c->prefix_addr, byte_count);
-            pos += 1 + byte_count;
+            if (c->prefix_is_v6) {
+                value[pos + 1] = c->prefix_offset;
+                memcpy(value + pos + 2, c->prefix_addr, byte_count);
+                pos += 2 + byte_count;
+            } else {
+                memcpy(value + pos + 1, c->prefix_addr, byte_count);
+                pos += 1 + byte_count;
+            }
         } else if (flowspec_is_numeric_type(c->type)) {
             for (j = 0; j < c->numeric_count; j++) {
                 pos = flowspec_put_numeric(
@@ -984,29 +1000,47 @@ static size_t flowspec_put_rule(uint8_t *value, size_t pos,
     return pos;
 }
 
-bgpkt_error bgpkt_update_set_mp_reach_flowspec(
-    bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count) {
+/* Shared FlowSpec setter core: reach selects MP_REACH (type 14)
+ * with a zero next-hop length, unreach selects MP_UNREACH
+ * (type 15). afi is 1 (RFC 8955) or 2 (RFC 8956). */
+static bgpkt_error flowspec_set_mp(bgpkt_msg *msg, int reach,
+                                   uint16_t afi,
+                                   const bgpkt_flowspec_rule *rules,
+                                   size_t count) {
     size_t i;
     size_t total;
     uint8_t *value;
     size_t pos;
     bgpkt_error rc;
+    uint8_t type = reach ? 14 : 15;
     if (!bgpkt_mp_is_update(msg)) {
         return BGPKT_ERR_INVALID;
     }
     if (rules == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (bgpkt_mp_has_attr(msg, 14)) {
+    if (bgpkt_mp_has_attr(msg, type)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
+        size_t j;
         rc = flowspec_rule_validate(&rules[i]);
         if (rc != BGPKT_OK) {
             return rc;
         }
+        /* A rule's prefix components must belong to the setter's
+         * family: IPv6 prefixes only under AFI 2, IPv4 only
+         * under AFI 1. */
+        for (j = 0; j < rules[i].component_count; j++) {
+            const bgpkt_flowspec_component *c =
+                &rules[i].components[j];
+            if ((c->type == 1 || c->type == 2) &&
+                c->prefix_is_v6 != (afi == 2)) {
+                return BGPKT_ERR_BAD_ATTRIBUTE;
+            }
+        }
     }
-    total = 4 + 1; /* AFI/SAFI + next-hop length 0 + reserved */
+    total = reach ? 5 : 3;
     for (i = 0; i < count; i++) {
         size_t payload = flowspec_rule_wire_len(&rules[i]);
         total += (payload < 0xF0 ? 1 : 2) + payload;
@@ -1015,59 +1049,39 @@ bgpkt_error bgpkt_update_set_mp_reach_flowspec(
     if (value == NULL) {
         return BGPKT_ERR_NOSPACE;
     }
-    bgpkt_wr_u16(value, 1);
+    bgpkt_wr_u16(value, afi);
     value[2] = 133;
-    value[3] = 0;
-    value[4] = 0;
-    pos = 5;
+    pos = 3;
+    if (reach) {
+        value[3] = 0;
+        value[4] = 0;
+        pos = 5;
+    }
     for (i = 0; i < count; i++) {
         pos = flowspec_put_rule(value, pos, &rules[i]);
     }
-    rc = mpf_store(msg, 1, 14, value, total, 1, 133, NULL, 0,
+    rc = mpf_store(msg, reach, type, value, total, afi, 133, NULL, 0,
                    MPF_ENTRIES_FLOWSPEC, rules, count);
     bgpkt_free(&msg->alloc, value);
     return rc;
 }
 
+bgpkt_error bgpkt_update_set_mp_reach_flowspec(
+    bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count) {
+    return flowspec_set_mp(msg, 1, 1, rules, count);
+}
+
 bgpkt_error bgpkt_update_set_mp_unreach_flowspec(
     bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count) {
-    size_t i;
-    size_t total;
-    uint8_t *value;
-    size_t pos;
-    bgpkt_error rc;
-    if (!bgpkt_mp_is_update(msg)) {
-        return BGPKT_ERR_INVALID;
-    }
-    if (rules == NULL && count != 0) {
-        return BGPKT_ERR_INVALID;
-    }
-    if (bgpkt_mp_has_attr(msg, 15)) {
-        return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
-    }
-    for (i = 0; i < count; i++) {
-        rc = flowspec_rule_validate(&rules[i]);
-        if (rc != BGPKT_OK) {
-            return rc;
-        }
-    }
-    total = 3;
-    for (i = 0; i < count; i++) {
-        size_t payload = flowspec_rule_wire_len(&rules[i]);
-        total += (payload < 0xF0 ? 1 : 2) + payload;
-    }
-    value = (uint8_t *)bgpkt_alloc(&msg->alloc, total);
-    if (value == NULL) {
-        return BGPKT_ERR_NOSPACE;
-    }
-    bgpkt_wr_u16(value, 1);
-    value[2] = 133;
-    pos = 3;
-    for (i = 0; i < count; i++) {
-        pos = flowspec_put_rule(value, pos, &rules[i]);
-    }
-    rc = mpf_store(msg, 0, 15, value, total, 1, 133, NULL, 0,
-                   MPF_ENTRIES_FLOWSPEC, rules, count);
-    bgpkt_free(&msg->alloc, value);
-    return rc;
+    return flowspec_set_mp(msg, 0, 1, rules, count);
+}
+
+bgpkt_error bgpkt_update_set_mp_reach_flowspec6(
+    bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count) {
+    return flowspec_set_mp(msg, 1, 2, rules, count);
+}
+
+bgpkt_error bgpkt_update_set_mp_unreach_flowspec6(
+    bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count) {
+    return flowspec_set_mp(msg, 0, 2, rules, count);
 }

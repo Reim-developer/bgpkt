@@ -186,15 +186,14 @@ struct bgpkt_msg {
     uint8_t rr_safi;
 };
 
-/* MP NLRI families (RFC 4760/4364/7432/8955). The classifier decides
- * which typed parser/builder owns an (AFI, SAFI) pair; anything else
- * is carried as validated raw bytes. FlowSpec is typed for IPv4
- * only: (2, 133) stays raw-carried. */
+/* MP NLRI families (RFC 4760/4364/7432/8955/8956). The classifier
+ * decides which typed parser/builder owns an (AFI, SAFI) pair;
+ * anything else is carried as validated raw bytes. */
 enum bgpkt_mp_family {
     BGPKT_MP_UNICAST,  /* (1, 1), (2, 1) */
     BGPKT_MP_VPN,      /* (1, 128), (2, 128) */
     BGPKT_MP_EVPN,     /* (25, 70) */
-    BGPKT_MP_FLOWSPEC, /* (1, 133) */
+    BGPKT_MP_FLOWSPEC, /* (1, 133), (2, 133) */
     BGPKT_MP_RAW       /* anything else */
 };
 enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi);

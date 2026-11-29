@@ -34,7 +34,7 @@ three files:
 | `route_refresh_orf` | accepts, parses the ORF section | `BAD_LENGTH` | ORF bodies (RFC 5291) are out of scope; a ROUTE-REFRESH body must be exactly 4 bytes |
 | `vpn_trailing_v4`, `vpn_trailing_v6` | accepts, masks host bits | `BAD_PREFIX` | trailing bits beyond the prefix length must be zero, in VPN NLRI too |
 | `evpn_type5_trailing` | accepts, masks host bits | `BAD_PREFIX` | trailing bits beyond the prefix length must be zero, in EVPN type 5 too |
-| `flowspec_trailing` | accepts, masks host bits | `BAD_PREFIX` | trailing bits beyond the prefix length must be zero, in FlowSpec prefix components too |
+| `flowspec_trailing`, `flowspec6_trailing` | accepts, masks host bits | `BAD_PREFIX` | trailing bits beyond the prefix length must be zero, in FlowSpec prefix components too (IPv4 and IPv6) |
 
 ## Lenient acceptances (oracle rejects, bgpkt accepts)
 
@@ -45,15 +45,18 @@ three files:
 | `mp_reach_raw_nh48`, `mp_reach_raw_nh100` | rejects the unknown AFI 99 / SAFI 99 at classification | carries the NLRI as validated raw bytes, including a next hop up to the 255-byte wire cap (100 bytes exercises the heap path past the 48-byte inline buffer) | same raw-carriage rule; a raw family's next hop is opaque bytes, not a typed address |
 | `mp_reach_raw_bgpls_evpn` | rejects the AFI 16388 / SAFI 70 combination at classification | carries the NLRI as validated raw bytes | same raw-carriage rule; an AFI/SAFI pair the oracle knows individually but not as a pair is still raw-carried |
 
-## Typed families (since v0.3.0)
+## Typed families (since v0.3.0; IPv6 FlowSpec since v0.5.0)
 
-VPNv4/VPNv6 (AFI 1/2, SAFI 128), EVPN (AFI 25, SAFI 70) and IPv4
-FlowSpec (AFI 1, SAFI 133) are parsed typed by both implementations
-now, so their vectors live in `vectors.txt` (13 vectors: `vpn_reach4`,
+VPNv4/VPNv6 (AFI 1/2, SAFI 128), EVPN (AFI 25, SAFI 70), IPv4
+FlowSpec (AFI 1, SAFI 133) and IPv6 FlowSpec (AFI 2, SAFI 133,
+RFC 8956) are parsed typed by both implementations now, so their
+vectors live in `vectors.txt` (17 vectors: `vpn_reach4`,
 `vpn_reach6`, `vpn_unreach4`, `vpn_unreach6_echoed`,
 `vpn_reach6_noll`, `evpn_reach`, `evpn_unreach`,
 `evpn_reach_mixed`, `flowspec_reach`, `flowspec_unreach`,
-`flowspec_multi`, `flowspec_wide_value`, `flowspec_long`). The
+`flowspec_multi`, `flowspec_wide_value`, `flowspec_long`,
+`flowspec6_reach`, `flowspec6_unreach`, `flowspec6_offset`,
+`flowspec6_multi`). The
 canonical dump prints VPN label stacks as `label:tc:s` joined by
 `+` (`-` for an empty stack), the RD as 16 hex digits, EVPN routes
 per type (`1:ead`, `2:macip`, `3:imet`, `4:es`, `5:ipprefix`,
@@ -72,13 +75,16 @@ Two deliberate gaps remain in the dump:
   pinned by unit tests instead (`Evpn.ReachDecodes` asserts
   `evpn_discarded == 1` for `evpn_reach`, which carries an unknown
   type 9 route).
-- IPv6 FlowSpec (AFI 2, SAFI 133), BGP-LS (AFI 16388, SAFI 71/72),
-  labeled unicast (AFI 1/2, SAFI 4) and RT-Constrain (AFI 1,
-  SAFI 132) are parsed typed by the oracle but carried raw by
-  bgpkt. A valid vector would decode on both sides but print
-  different dumps, so no such vector can live in any of the three
-  files. The raw-carriage rule itself is witnessed by
-  `mp_reach_raw_bgpls_evpn` in `vectors_lenient.txt`.
+- BGP-LS (AFI 16388, SAFI 71/72), labeled unicast (AFI 1/2,
+  SAFI 4) and RT-Constrain (AFI 1, SAFI 132) are parsed typed by
+  the oracle but carried raw by bgpkt. A valid vector would
+  decode on both sides but print different dumps, so no such
+  vector can live in any of the three files. The raw-carriage
+  rule itself is witnessed by `mp_reach_raw_bgpls_evpn` in
+  `vectors_lenient.txt`. (IPv6 FlowSpec left this list in
+  v0.5.0: it is typed now, with `flowspec6_trailing` in
+  `vectors_strict.txt` witnessing the same trailing-bits
+  divergence as `flowspec_trailing`.)
 
 ## Vectors outside the shared corpus
 

@@ -40,12 +40,11 @@ sockets, no session, no RIB, no best-path selection: a codec only.
 
 ## What it does not do
 
-MP-BGP NLRI for IPv6 FlowSpec (AFI 2, SAFI 133), BGP-LS
-(AFI 16388, SAFI 71/72), labeled unicast (SAFI 4) and
-RT-Constrain (AFI 1, SAFI 132) is carried as validated raw
-bytes, not parsed. ORF sections in ROUTE-REFRESH (RFC 5291) are
-rejected, not decoded. Add-Path, sockets, FSM/session, RIB,
-RPKI, BMP and MRT are out of scope.
+MP-BGP NLRI for BGP-LS (AFI 16388, SAFI 71/72), labeled unicast
+(SAFI 4) and RT-Constrain (AFI 1, SAFI 132) is carried as
+validated raw bytes, not parsed. ORF sections in ROUTE-REFRESH
+(RFC 5291) are rejected, not decoded. Add-Path, sockets,
+FSM/session, RIB, RPKI, BMP and MRT are out of scope.
 
 ## Build
 

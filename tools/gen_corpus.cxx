@@ -117,6 +117,21 @@ int main() {
     Write("update_mp_unreach_flowspec",
           Vec(kUpdateMpUnreachFlowspec,
               sizeof(kUpdateMpUnreachFlowspec)));
+    Write("update_mp_reach_flowspec6",
+          Vec(kUpdateMpReachFlowspec6,
+              sizeof(kUpdateMpReachFlowspec6)));
+    Write("update_mp_unreach_flowspec6",
+          Vec(kUpdateMpUnreachFlowspec6,
+              sizeof(kUpdateMpUnreachFlowspec6)));
+    Write("update_mp_reach_flowspec6_offset",
+          Vec(kUpdateMpReachFlowspec6Offset,
+              sizeof(kUpdateMpReachFlowspec6Offset)));
+    Write("update_mp_reach_flowspec6_multi",
+          Vec(kUpdateMpReachFlowspec6Multi,
+              sizeof(kUpdateMpReachFlowspec6Multi)));
+    Write("update_mp_reach_flowspec6_trailing",
+          Vec(kUpdateMpReachFlowspec6Trailing,
+              sizeof(kUpdateMpReachFlowspec6Trailing)));
     Write("update_mp_reach_v6_empty",
           Vec(kUpdateMpReachV6Empty, sizeof(kUpdateMpReachV6Empty)));
     v = Vec(kOpen, sizeof(kOpen));

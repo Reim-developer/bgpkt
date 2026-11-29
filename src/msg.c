@@ -282,7 +282,7 @@ enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi) {
     if (afi == 25 && safi == 70) {
         return BGPKT_MP_EVPN;
     }
-    if (afi == 1 && safi == 133) {
+    if ((afi == 1 || afi == 2) && safi == 133) {
         return BGPKT_MP_FLOWSPEC;
     }
     return BGPKT_MP_RAW;

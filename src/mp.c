@@ -229,7 +229,7 @@ bgpkt_error bgpkt_update_set_mp_reach_raw(bgpkt_msg *msg, uint16_t afi,
     if (afi == 25 && safi == 70) {
         return BGPKT_ERR_INVALID;
     }
-    if (afi == 1 && safi == 133) {
+    if ((afi == 1 || afi == 2) && safi == 133) {
         return BGPKT_ERR_INVALID;
     }
     if (bgpkt_mp_has_attr(msg, 14)) {
@@ -361,7 +361,7 @@ bgpkt_error bgpkt_update_set_mp_unreach_raw(bgpkt_msg *msg, uint16_t afi,
     if (afi == 25 && safi == 70) {
         return BGPKT_ERR_INVALID;
     }
-    if (afi == 1 && safi == 133) {
+    if ((afi == 1 || afi == 2) && safi == 133) {
         return BGPKT_ERR_INVALID;
     }
     if (bgpkt_mp_has_attr(msg, 15)) {

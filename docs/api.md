@@ -309,6 +309,8 @@ Exactly one NLRI view is populated, by AFI/SAFI:
 - VPNv6 (AFI 2, SAFI 128): `vpn6` / `vpn6_count`.
 - EVPN (AFI 25, SAFI 70): `evpn` / `evpn_count`.
 - IPv4 FlowSpec (AFI 1, SAFI 133): `flowspec` / `flowspec_count`.
+- IPv6 FlowSpec (AFI 2, SAFI 133): `flowspec` / `flowspec_count`
+  (RFC 8956; prefix components carry an offset byte).
 - Any other AFI/SAFI: `raw` / `raw_len` — carried as validated
   raw bytes. Only the framing is checked (AFI, SAFI, next-hop
   length, reserved byte); the NLRI bytes are never interpreted
@@ -325,8 +327,8 @@ FlowSpec takes a zero-length next hop (it carries none).
 
 The typed setters take IPv4 or IPv6 prefixes; the raw setters take
 verbatim NLRI bytes for any other AFI/SAFI and reject (1, 1),
-(2, 1), (1, 128), (2, 128), (25, 70) and (1, 133) — use the typed
-setters for those. The raw setters accept a next hop up to the
+(2, 1), (1, 128), (2, 128), (25, 70), (1, 133) and (2, 133) — use
+the typed setters for those. The raw setters accept a next hop up to the
 255-byte wire cap (the view stores up to 48 bytes inline and
 heap-allocates past that). An empty prefix list is legal: an
 empty MP_REACH is the End-of-RIB marker, an empty MP_UNREACH
@@ -515,7 +517,7 @@ Announcement flag profiles for type 6 (RFC 9251 section 9.7)
 are NOT validated: only the structural shape is checked. The
 `flags` byte is carried verbatim, including reserved bits.
 
-### FlowSpec (AFI 1, SAFI 133, RFC 8955)
+### FlowSpec (AFI 1, SAFI 133, RFC 8955; AFI 2, SAFI 133, RFC 8956)
 
 ```c
 typedef struct {
@@ -554,6 +556,10 @@ bgpkt_error bgpkt_update_set_mp_reach_flowspec(
     bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count);
 bgpkt_error bgpkt_update_set_mp_unreach_flowspec(
     bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count);
+bgpkt_error bgpkt_update_set_mp_reach_flowspec6(
+    bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count);
+bgpkt_error bgpkt_update_set_mp_unreach_flowspec6(
+    bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count);
 ```
 
 A rule is an ordered list of components, strictly ascending by
@@ -561,9 +567,12 @@ type code, at most one per type, never empty. Component types:
 1 destination prefix, 2 source prefix, 3 IP protocol, 4 port,
 5 destination port, 6 source port, 7 ICMP type, 8 ICMP code,
 9 TCP flags, 10 packet length, 11 DSCP, 12 fragment, 13 flow
-label. Types 1 and 2 carry a prefix (IPv4: length byte + bytes,
-length at most 32; IPv6 is carried in the view but only IPv4 is
-typed — IPv6 FlowSpec stays raw-carried). Types 3–8, 10, 11, 13
+label. Types 1 and 2 carry a prefix: IPv4 is a length byte +
+address bytes (length at most 32); IPv6 (RFC 8956) is a length
+byte, an offset byte, then address bytes (length at most 128).
+A prefix component carries exactly one family: the IPv4
+setters reject a component with `prefix_is_v6` set and the
+IPv6 setters reject one without it. Types 3–8, 10, 11, 13
 carry a list of numeric terms; types 9 and 12 carry a list of
 bitmask terms.
 

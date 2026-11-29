@@ -993,50 +993,75 @@ static bgpkt_error flowspec_parse_bitmask(const uint8_t *v, size_t *pos,
     return BGPKT_OK;
 }
 
-/* Parse one IPv4 prefix component (types 1, 2) at *pos: length byte
- * + ceil(len/8) address bytes. Trailing prefix bits are rejected
- * (the oracle masks them). */
+/* Parse one prefix component (types 1, 2) at *pos: IPv4 is a
+ * length byte + ceil(len/8) address bytes; IPv6 (RFC 8956
+ * section 3.1) adds an offset byte after the length byte.
+ * Trailing prefix bits are rejected (the oracle masks them). */
 static bgpkt_error flowspec_parse_prefix(const uint8_t *v, size_t *pos,
-                                         size_t end, int type,
+                                         size_t end, int type, int is_v6,
                                          bgpkt_flowspec_component *comp,
                                          size_t base_off,
                                          bgpkt_decode_error *err) {
     uint8_t len;
+    uint8_t offset = 0;
     size_t byte_count;
+    size_t header_len;
     size_t i;
-    bgpkt_prefix prefix;
-    bgpkt_error rc;
     if (*pos >= end) {
         return fail(err, BGPKT_ERR_TRUNCATED, base_off + *pos,
                     "FlowSpec prefix truncated");
     }
     len = v[*pos];
-    if (len > 32) {
+    header_len = is_v6 ? 2 : 1;
+    if (is_v6) {
+        if (*pos + 1 >= end) {
+            return fail(err, BGPKT_ERR_TRUNCATED, base_off + *pos,
+                        "FlowSpec IPv6 prefix truncated before the "
+                        "offset byte");
+        }
+        offset = v[*pos + 1];
+    }
+    if (len > (is_v6 ? 128 : 32)) {
         return fail(err, BGPKT_ERR_BAD_PREFIX, base_off + *pos,
-                    "FlowSpec prefix length %u exceeds 32",
-                    (unsigned)len);
+                    "FlowSpec prefix length %u exceeds %u",
+                    (unsigned)len, is_v6 ? 128 : 32);
     }
     byte_count = (len + 7) / 8;
-    if (*pos + 1 + byte_count > end) {
+    if (*pos + header_len + byte_count > end) {
         return fail(err, BGPKT_ERR_TRUNCATED, base_off + *pos,
                     "FlowSpec prefix truncated");
     }
-    memset(&prefix, 0, sizeof(prefix));
-    prefix.len = len;
-    for (i = 0; i < byte_count; i++) {
-        prefix.addr[i] = v[*pos + 1 + i];
-    }
-    rc = bgpkt_prefix_validate(&prefix);
-    if (rc != BGPKT_OK) {
-        return fail(err, rc, base_off + *pos,
-                    "FlowSpec prefix has trailing bits set");
-    }
     comp->type = (uint8_t)type;
-    memcpy(comp->prefix_addr, prefix.addr, 4);
     comp->prefix_len = len;
-    comp->prefix_offset = 0;
-    comp->prefix_is_v6 = 0;
-    *pos += 1 + byte_count;
+    comp->prefix_offset = offset;
+    comp->prefix_is_v6 = is_v6;
+    memset(comp->prefix_addr, 0, sizeof(comp->prefix_addr));
+    for (i = 0; i < byte_count; i++) {
+        comp->prefix_addr[i] = v[*pos + header_len + i];
+    }
+    if (is_v6) {
+        bgpkt_prefix6 prefix6;
+        bgpkt_error rc;
+        memcpy(prefix6.addr, comp->prefix_addr, 16);
+        prefix6.len = len;
+        rc = bgpkt_prefix6_validate(&prefix6);
+        if (rc != BGPKT_OK) {
+            return fail(err, rc, base_off + *pos,
+                        "FlowSpec prefix has trailing bits set");
+        }
+    } else {
+        bgpkt_prefix prefix;
+        bgpkt_error rc;
+        memset(&prefix, 0, sizeof(prefix));
+        prefix.len = len;
+        memcpy(prefix.addr, comp->prefix_addr, 4);
+        rc = bgpkt_prefix_validate(&prefix);
+        if (rc != BGPKT_OK) {
+            return fail(err, rc, base_off + *pos,
+                        "FlowSpec prefix has trailing bits set");
+        }
+    }
+    *pos += header_len + byte_count;
     return BGPKT_OK;
 }
 
@@ -1056,7 +1081,8 @@ static void flowspec_free_scratch(const bgpkt_allocator *alloc,
  * the rule must not be empty (same as the oracle's validate()). */
 static bgpkt_error flowspec_parse_rule(bgpkt_msg *msg, int reach,
                                        const uint8_t *v, size_t start,
-                                       size_t end, size_t base_off,
+                                       size_t end, int is_v6,
+                                       size_t base_off,
                                        bgpkt_decode_error *err) {
     bgpkt_flowspec_component components[BGPKT_FLOWSPEC_MAX_COMPONENTS];
     size_t component_count = 0;
@@ -1077,7 +1103,7 @@ static bgpkt_error flowspec_parse_rule(bgpkt_msg *msg, int reach,
         memset(comp, 0, sizeof(*comp));
         pos++;
         if (type == 1 || type == 2) {
-            rc = flowspec_parse_prefix(v, &pos, end, type, comp,
+            rc = flowspec_parse_prefix(v, &pos, end, type, is_v6, comp,
                                        base_off, err);
             if (rc != BGPKT_OK) {
                 goto fail;
@@ -1137,10 +1163,12 @@ fail:
 }
 
 /* Parse the FlowSpec NLRI section: a sequence of rules, each with a
- * length prefix (1 byte below 0xF0, else 2-byte 0xF000 | length). */
+ * length prefix (1 byte below 0xF0, else 2-byte 0xF000 | length).
+ * is_v6 selects the IPv6 prefix form (RFC 8956). */
 static bgpkt_error flowspec_parse_nlri(bgpkt_msg *msg, int reach,
                                        const uint8_t *v, size_t nlri_start,
-                                       size_t vlen, size_t value_off,
+                                       size_t vlen, int is_v6,
+                                       size_t value_off,
                                        bgpkt_decode_error *err) {
     size_t pos = nlri_start;
     while (pos < vlen) {
@@ -1167,7 +1195,8 @@ static bgpkt_error flowspec_parse_nlri(bgpkt_msg *msg, int reach,
                         (unsigned)rule_len);
         }
         rc = flowspec_parse_rule(msg, reach, v, rule_start,
-                                 rule_start + rule_len, value_off, err);
+                                 rule_start + rule_len, is_v6, value_off,
+                                 err);
         if (rc != BGPKT_OK) {
             return rc;
         }
@@ -1374,7 +1403,7 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
     }
     if (family == BGPKT_MP_FLOWSPEC) {
         return flowspec_parse_nlri(msg, 1, v, nlri_start, vlen,
-                                   value_off, err);
+                                   afi == 2, value_off, err);
     }
     return decode_mp_nlri(msg, 1, v, nlri_start, vlen, family, afi,
                           value_off, err);
@@ -1413,7 +1442,8 @@ static bgpkt_error decode_mp_unreach(bgpkt_msg *msg, const uint8_t *v,
         return evpn_parse_nlri(msg, 0, v, 3, vlen, value_off, err);
     }
     if (family == BGPKT_MP_FLOWSPEC) {
-        return flowspec_parse_nlri(msg, 0, v, 3, vlen, value_off, err);
+        return flowspec_parse_nlri(msg, 0, v, 3, vlen, afi == 2,
+                                   value_off, err);
     }
     return decode_mp_nlri(msg, 0, v, 3, vlen, family, afi, value_off,
                           err);

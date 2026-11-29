@@ -334,8 +334,8 @@ typedef struct bgpkt_attr {
  * (RFC 4364), vpn6/vpn6_count when afi is 2 and safi is 128,
  * evpn/evpn_count when afi is 25 and safi is 70 (RFC 7432),
  * flowspec/flowspec_count when afi is 1 and safi is 133
- * (RFC 8955; IPv6 FlowSpec stays raw-carried), raw/raw_len for any
- * validated bytes, never dropped). For VPN the stored next hop is
+ * (RFC 8955) or afi is 2 and safi is 133 (RFC 8956),
+ * raw/raw_len for any validated bytes, never dropped). For VPN the stored next hop is
  * 12, 24 or 48 bytes (RD + address, RD + address + RD + link-local);
  * next_hop points past the RD at the address (4 or 16 bytes) and
  * link_local_next_hop points at the link-local address when the
