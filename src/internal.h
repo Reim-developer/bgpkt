@@ -97,13 +97,15 @@ struct bgpkt_msg {
     uint32_t agg_as;
     uint8_t agg_addr[4];
     /* MP_REACH_NLRI (type 14) typed view. next_hop is stored inline
-     * (at most 32 bytes: global + link-local). Exactly one of the
-     * NLRI lists is populated: v4 for AFI 1 / SAFI 1, v6 for AFI 2 /
-     * SAFI 1, raw for any other AFI/SAFI. */
+     * (at most 48 bytes: 32 for unicast global + link-local, 48 for
+     * a VPN next hop with two RDs). Exactly one of the NLRI lists is
+     * populated: v4 for AFI 1 / SAFI 1, v6 for AFI 2 / SAFI 1, vpn4
+     * for AFI 1 / SAFI 128, vpn6 for AFI 2 / SAFI 128, raw for any
+     * other AFI/SAFI. Each VPN entry owns its label array. */
     int has_mp_reach;
     uint16_t mp_reach_afi;
     uint8_t mp_reach_safi;
-    uint8_t mp_reach_nh[32];
+    uint8_t mp_reach_nh[48];
     size_t mp_reach_nh_len;
     bgpkt_prefix *mp_reach_v4;
     size_t mp_reach_v4_count;
@@ -111,11 +113,18 @@ struct bgpkt_msg {
     bgpkt_prefix6 *mp_reach_v6;
     size_t mp_reach_v6_count;
     size_t mp_reach_v6_cap;
+    bgpkt_vpn4_nlri *mp_reach_vpn4;
+    size_t mp_reach_vpn4_count;
+    size_t mp_reach_vpn4_cap;
+    bgpkt_vpn6_nlri *mp_reach_vpn6;
+    size_t mp_reach_vpn6_count;
+    size_t mp_reach_vpn6_cap;
     uint8_t *mp_reach_raw;
     size_t mp_reach_raw_len;
     bgpkt_mp_reach mp_reach_view;
     /* MP_UNREACH_NLRI (type 15) typed view. Same NLRI rule as above;
-     * no next hop. */
+     * no next hop. Withdrawn VPN entries carry no labels: the wire
+     * holds the 0x800000 compatibility field instead. */
     int has_mp_unreach;
     uint16_t mp_unreach_afi;
     uint8_t mp_unreach_safi;
@@ -125,6 +134,12 @@ struct bgpkt_msg {
     bgpkt_prefix6 *mp_unreach_v6;
     size_t mp_unreach_v6_count;
     size_t mp_unreach_v6_cap;
+    bgpkt_vpn4_nlri *mp_unreach_vpn4;
+    size_t mp_unreach_vpn4_count;
+    size_t mp_unreach_vpn4_cap;
+    bgpkt_vpn6_nlri *mp_unreach_vpn6;
+    size_t mp_unreach_vpn6_count;
+    size_t mp_unreach_vpn6_cap;
     uint8_t *mp_unreach_raw;
     size_t mp_unreach_raw_len;
     bgpkt_mp_unreach mp_unreach_view;
@@ -139,7 +154,15 @@ struct bgpkt_msg {
     uint8_t rr_safi;
 };
 
-/* Message lifecycle and growth helpers (msg.c). */
+/* MP NLRI families (RFC 4760/4364/7432/8955). The classifier decides
+ * which typed parser/builder owns an (AFI, SAFI) pair; anything else
+ * is carried as validated raw bytes. */
+enum bgpkt_mp_family {
+    BGPKT_MP_UNICAST,  /* (1, 1), (2, 1) */
+    BGPKT_MP_VPN,      /* (1, 128), (2, 128) */
+    BGPKT_MP_RAW       /* anything else */
+};
+enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi);
 bgpkt_msg *bgpkt_msg_new(const bgpkt_allocator *alloc,
                          enum bgpkt_msg_kind kind);
 bgpkt_error bgpkt_msg_add_param(bgpkt_msg *msg, uint8_t type,
@@ -176,6 +199,12 @@ bgpkt_error bgpkt_msg_set_mp_header(bgpkt_msg *msg, int reach,
 bgpkt_error bgpkt_msg_add_mp_prefix(bgpkt_msg *msg, int reach, int v6,
                                     const bgpkt_prefix *p4,
                                     const bgpkt_prefix6 *p6);
+/* Append one VPN NLRI entry (deep copy: the entry's label array is
+ * copied). For MP_UNREACH the labels are dropped: a withdraw carries
+ * the 0x800000 compatibility field, not a stack. */
+bgpkt_error bgpkt_msg_add_mp_vpn(bgpkt_msg *msg, int reach, int v6,
+                                 const bgpkt_vpn4_nlri *e4,
+                                 const bgpkt_vpn6_nlri *e6);
 bgpkt_error bgpkt_msg_set_mp_raw(bgpkt_msg *msg, int reach, uint16_t afi,
                                  uint8_t safi, const uint8_t *nh,
                                  size_t nh_len, const uint8_t *raw,

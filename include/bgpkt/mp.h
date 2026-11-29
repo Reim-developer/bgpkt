@@ -44,10 +44,32 @@ bgpkt_error bgpkt_update_set_mp_reach6(
     const uint8_t *link_local_next_hop, const bgpkt_prefix6 *prefixes,
     size_t count);
 
+/* Set MP_REACH_NLRI for VPNv4 (AFI 1, SAFI 128, RFC 4364): the next
+ * hop is a 4-byte IPv4 address, stored on the wire as a 12-byte
+ * next hop (zero RD + address). Each entry carries an MPLS label
+ * stack (non-empty, bottom-of-stack exactly on the last entry), a
+ * Route Distinguisher and an IPv4 prefix. An empty entry list is
+ * the End-of-RIB marker. Same duplicate error as
+ * bgpkt_update_set_mp_reach; an all-zero next hop or an invalid
+ * entry fails with BGPKT_ERR_BAD_ATTRIBUTE. */
+bgpkt_error bgpkt_update_set_mp_reach_vpn4(bgpkt_msg *msg,
+                                           const uint8_t *next_hop,
+                                           const bgpkt_vpn4_nlri *entries,
+                                           size_t count);
+
+/* Set MP_REACH_NLRI for VPNv6 (AFI 2, SAFI 128): the next hop is a
+ * 16-byte IPv6 address; link_local_next_hop is NULL for a 24-byte
+ * next hop or 16 bytes for the 48-byte form (global + link-local).
+ * Same errors as bgpkt_update_set_mp_reach_vpn4. */
+bgpkt_error bgpkt_update_set_mp_reach_vpn6(
+    bgpkt_msg *msg, const uint8_t *next_hop,
+    const uint8_t *link_local_next_hop,
+    const bgpkt_vpn6_nlri *entries, size_t count);
+
 /* Set MP_REACH_NLRI for any other AFI/SAFI as raw NLRI bytes: the
  * NLRI is stored verbatim and never interpreted. next_hop_len is at
- * most 32. (1, 1) and (2, 1) are rejected: use the typed setters.
- * Same duplicate error as above. */
+ * most 32. (1, 1), (2, 1), (1, 128) and (2, 128) are rejected: use
+ * the typed setters. Same duplicate error as above. */
 bgpkt_error bgpkt_update_set_mp_reach_raw(bgpkt_msg *msg, uint16_t afi,
                                           uint8_t safi,
                                           const uint8_t *next_hop,
@@ -66,8 +88,23 @@ bgpkt_error bgpkt_update_set_mp_unreach6(bgpkt_msg *msg,
                                          const bgpkt_prefix6 *prefixes,
                                          size_t count);
 
+/* Set MP_UNREACH_NLRI for VPNv4 (AFI 1, SAFI 128). The entries'
+ * label stacks are ignored: a withdraw carries the 0x800000
+ * compatibility field in the label position (RFC 8277 section 2.4),
+ * so the stored view has no labels. Same errors as
+ * bgpkt_update_set_mp_reach_vpn4, minus the next-hop rules. */
+bgpkt_error bgpkt_update_set_mp_unreach_vpn4(bgpkt_msg *msg,
+                                             const bgpkt_vpn4_nlri *entries,
+                                             size_t count);
+
+/* Set MP_UNREACH_NLRI for VPNv6 (AFI 2, SAFI 128). */
+bgpkt_error bgpkt_update_set_mp_unreach_vpn6(bgpkt_msg *msg,
+                                             const bgpkt_vpn6_nlri *entries,
+                                             size_t count);
+
 /* Set MP_UNREACH_NLRI for any other AFI/SAFI as raw NLRI bytes.
- * (1, 1) and (2, 1) are rejected: use the typed setters. */
+ * (1, 1), (2, 1), (1, 128) and (2, 128) are rejected: use the
+ * typed setters. */
 bgpkt_error bgpkt_update_set_mp_unreach_raw(bgpkt_msg *msg, uint16_t afi,
                                             uint8_t safi,
                                             const uint8_t *nlri,

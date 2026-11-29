@@ -3,7 +3,7 @@ project(bgpkt VERSION 0.3.0 LANGUAGES C CXX)
 
 add_library(bgpkt src/alloc.c src/error.c src/version.c src/msg.c
     src/decode.c src/open.c src/update.c src/encode.c src/route_refresh.c
-    src/mp.c)
+    src/mp.c src/mp_families.c)
 target_include_directories(bgpkt PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
@@ -66,6 +66,7 @@ if(BGPKT_BUILD_TESTS)
         tests/test_adversarial.cxx
         tests/test_route_refresh.cxx
         tests/test_mp.cxx
+        tests/test_mp_families.cxx
     )
     target_link_libraries(bgpkt_tests PRIVATE bgpkt GTest::gtest_main)
     if(MSVC)

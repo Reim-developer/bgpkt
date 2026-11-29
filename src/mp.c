@@ -242,11 +242,12 @@ bgpkt_error bgpkt_update_set_mp_reach_raw(bgpkt_msg *msg, uint16_t afi,
         return BGPKT_ERR_INVALID;
     }
     if (next_hop_len > 32) {
-        /* The typed view stores the next hop inline (32 bytes max).
-         * No standardized family needs more. */
+        /* The raw setter serves untyped families only; no
+         * standardized untyped family needs more than 32 bytes
+         * (the 48-byte form is VPN-only and has a typed setter). */
         return BGPKT_ERR_INVALID;
     }
-    if ((afi == 1 || afi == 2) && safi == 1) {
+    if ((afi == 1 || afi == 2) && (safi == 1 || safi == 128)) {
         return BGPKT_ERR_INVALID;
     }
     if (mp_has_attr(msg, 14)) {
@@ -372,7 +373,7 @@ bgpkt_error bgpkt_update_set_mp_unreach_raw(bgpkt_msg *msg, uint16_t afi,
     if (nlri == NULL && nlri_len != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if ((afi == 1 || afi == 2) && safi == 1) {
+    if ((afi == 1 || afi == 2) && (safi == 1 || safi == 128)) {
         return BGPKT_ERR_INVALID;
     }
     if (mp_has_attr(msg, 15)) {

@@ -215,11 +215,204 @@ static bgpkt_error decode_as_path(bgpkt_msg *msg, const uint8_t *v,
     return BGPKT_OK;
 }
 
-/* Nonzero when the AFI/SAFI pair is a unicast family bgpkt parses
- * fully: IPv4 unicast (1, 1) or IPv6 unicast (2, 1). Any other pair
- * is carried as validated raw bytes. */
-static int mp_is_unicast(uint16_t afi, uint8_t safi) {
-    return (afi == 1 || afi == 2) && safi == 1;
+/* --- VPN NLRI (AFI 1/2, SAFI 128, RFC 4364 / RFC 8277) --- */
+
+/* One VPN NLRI entry under construction: labels in a bounded stack
+ * array (a u8 length field caps the stack at 10 entries), RD, and
+ * the prefix address bytes. */
+#define BGPKT_VPN_MAX_LABELS 10
+
+struct vpn_scratch {
+    bgpkt_mpls_label labels[BGPKT_VPN_MAX_LABELS];
+    size_t label_count;
+    bgpkt_rd rd;
+    uint8_t prefix_addr[16];
+    uint8_t prefix_len;
+};
+
+/* Decode one 3-byte MPLS label-stack entry: label[20] | TC[3] | S[1]. */
+static void vpn_label_from_wire(const uint8_t *p,
+                                bgpkt_mpls_label *out) {
+    uint32_t raw =
+        ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
+    out->label = (raw >> 4) & 0xFFFFFu;
+    out->traffic_class = (uint8_t)((raw >> 1) & 0x7u);
+    out->bottom_of_stack = (int)(raw & 0x1u);
+}
+
+/* Nonzero when the 8 bytes at v[off..off+8) are all zero. */
+static int vpn_rd_is_zero(const uint8_t *v, size_t off) {
+    size_t i;
+    for (i = 0; i < 8; i++) {
+        if (v[off + i] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Walk a BOS-terminated label stack at v[*pos..end), bounded by
+ * total_bits (the NLRI length field). Writes at most
+ * BGPKT_VPN_MAX_LABELS entries into labels, returns the count and
+ * advances *pos past the stack. Fails when the stack runs past
+ * total_bits without a bottom-of-stack marker or runs out of bytes.
+ * Mirrors the oracle's decode_label_stack. */
+static bgpkt_error vpn_parse_label_stack(const uint8_t *v, size_t *pos,
+                                         size_t end, unsigned total_bits,
+                                         bgpkt_mpls_label *labels,
+                                         size_t *count_out,
+                                         size_t off_base,
+                                         bgpkt_decode_error *err) {
+    size_t count = 0;
+    unsigned label_bits = 0;
+    for (;;) {
+        bgpkt_mpls_label entry;
+        if (label_bits + 24 > total_bits) {
+            return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + *pos,
+                        "VPN NLRI label stack has no bottom-of-stack "
+                        "marker");
+        }
+        if (*pos + 3 > end) {
+            return fail(err, BGPKT_ERR_TRUNCATED, off_base + *pos,
+                        "VPN NLRI truncated inside label stack");
+        }
+        if (count >= BGPKT_VPN_MAX_LABELS) {
+            return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + *pos,
+                        "VPN NLRI label stack exceeds %u entries",
+                        BGPKT_VPN_MAX_LABELS);
+        }
+        vpn_label_from_wire(v + *pos, &entry);
+        labels[count] = entry;
+        count++;
+        *pos += 3;
+        label_bits += 24;
+        if (entry.bottom_of_stack) {
+            *count_out = count;
+            return BGPKT_OK;
+        }
+    }
+}
+
+/* Parse one VPN NLRI entry at *pos within the MP NLRI value
+ * [nlri_start, vlen). The entry is length-prefixed in bits:
+ * total_len | label stack | RD | prefix. Advances *pos past the
+ * entry. When withdraw is nonzero the label position holds the
+ * RFC 8277 section 2.4 compatibility field (0x800000, or GoBGP's
+ * 0x000000) or an echoed announce-mode stack; either way the labels
+ * are discarded and scratch->label_count is 0. Mirrors the oracle's
+ * decode_one_vpn_nlri / decode_one_vpn_withdraw_nlri; trailing
+ * prefix bits are rejected here (the oracle masks them). */
+static bgpkt_error vpn_parse_nlri(const uint8_t *v, size_t *pos,
+                                  size_t vlen, int v6, int withdraw,
+                                  struct vpn_scratch *scratch,
+                                  size_t off_base,
+                                  bgpkt_decode_error *err) {
+    size_t start = *pos;
+    unsigned total_bits;
+    size_t value_len;
+    size_t value_end;
+    size_t p;
+    unsigned label_bits;
+    unsigned prefix_len;
+    size_t prefix_bytes;
+    size_t i;
+    if (*pos >= vlen) {
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base + start,
+                    "VPN NLRI truncated at end of attribute");
+    }
+    total_bits = v[*pos];
+    value_len = (size_t)((total_bits + 7) / 8);
+    if (*pos + 1 + value_len > vlen) {
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base + start,
+                    "VPN NLRI truncated: length %u bits requires %u "
+                    "bytes",
+                    total_bits, (unsigned)value_len);
+    }
+    value_end = *pos + 1 + value_len;
+    if (total_bits < 88) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + start,
+                    "VPN NLRI length %u bits is shorter than "
+                    "label+RD",
+                    total_bits);
+    }
+    p = *pos + 1;
+    scratch->label_count = 0;
+    if (withdraw && v[p] == 0x80 && v[p + 1] == 0 && v[p + 2] == 0) {
+        /* RFC 8277 section 2.4 compatibility field: one 3-octet
+         * entry, labels discarded. */
+        p += 3;
+        label_bits = 24;
+    } else if (withdraw && v[p] == 0 && v[p + 1] == 0 &&
+               v[p + 2] == 0) {
+        /* GoBGP's ZERO_LABEL: same single-field shape. */
+        p += 3;
+        label_bits = 24;
+    } else {
+        bgpkt_error rc;
+        size_t stack_end = p;
+        size_t walked = 0;
+        rc = vpn_parse_label_stack(v, &stack_end, value_end, total_bits,
+                                   scratch->labels, &walked, off_base,
+                                   err);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+        label_bits = (unsigned)(walked * 24);
+        if (!withdraw) {
+            scratch->label_count = walked;
+        }
+        p = stack_end;
+    }
+    /* RD: 8 bytes after the label field. */
+    if (p + 8 > value_end) {
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base + start,
+                    "VPN NLRI truncated before Route Distinguisher");
+    }
+    scratch->rd.type = bgpkt_rd_u16(v + p);
+    memcpy(scratch->rd.value, v + p + 2, 6);
+    p += 8;
+    /* The remaining length bits are the prefix. */
+    if (label_bits + 64 > total_bits) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + start,
+                    "VPN NLRI length %u bits cannot hold the label "
+                    "field plus Route Distinguisher",
+                    total_bits);
+    }
+    prefix_len = total_bits - label_bits - 64;
+    if ((v6 && prefix_len > 128) || (!v6 && prefix_len > 32)) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + start,
+                    "VPN NLRI prefix length %u exceeds %u", prefix_len,
+                    v6 ? 128 : 32);
+    }
+    prefix_bytes = (size_t)((prefix_len + 7) / 8);
+    if (p + prefix_bytes > value_end) {
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base + start,
+                    "VPN NLRI truncated before prefix");
+    }
+    memset(scratch->prefix_addr, 0, sizeof(scratch->prefix_addr));
+    for (i = 0; i < prefix_bytes; i++) {
+        scratch->prefix_addr[i] = v[p + i];
+    }
+    scratch->prefix_len = (uint8_t)prefix_len;
+    if (v6) {
+        bgpkt_prefix6 prefix6;
+        memcpy(prefix6.addr, scratch->prefix_addr, 16);
+        prefix6.len = (uint8_t)prefix_len;
+        if (bgpkt_prefix6_validate(&prefix6) != BGPKT_OK) {
+            return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + start,
+                        "VPN NLRI prefix has nonzero trailing bits");
+        }
+    } else {
+        bgpkt_prefix prefix;
+        memcpy(prefix.addr, scratch->prefix_addr, 4);
+        prefix.len = (uint8_t)prefix_len;
+        if (bgpkt_prefix_validate(&prefix) != BGPKT_OK) {
+            return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + start,
+                        "VPN NLRI prefix has nonzero trailing bits");
+        }
+    }
+    *pos = value_end;
+    return BGPKT_OK;
 }
 
 /* Validate one MP_REACH_NLRI value (RFC 4760 section 3) and record
@@ -234,6 +427,7 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
     size_t nlri_start;
     size_t pos;
     bgpkt_error rc;
+    enum bgpkt_mp_family family;
     if (vlen < 4) {
         return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off,
                     "MP_REACH_NLRI length %u is below 4",
@@ -249,7 +443,8 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
                     (unsigned)nh_len);
     }
     nlri_start = 4 + nh_len + 1;
-    if (!mp_is_unicast(afi, safi)) {
+    family = bgpkt_mp_classify(afi, safi);
+    if (family == BGPKT_MP_RAW) {
         /* Any other AFI/SAFI: carry the NLRI as validated raw bytes.
          * Only the framing (AFI/SAFI/NH-len/reserved) is checked. */
         rc = bgpkt_msg_set_mp_raw(msg, 1, afi, safi, v + 4, nh_len,
@@ -259,23 +454,43 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
         }
         return BGPKT_OK;
     }
-    /* Next-hop length rules (same as the oracle): IPv4 unicast takes
-     * 4, 16 or 32 bytes (RFC 8950 allows an IPv6 next hop for IPv4
-     * NLRI), IPv6 unicast takes 16 or 32. A 32-byte next hop is the
-     * global address followed by the IPv6 link-local address. */
-    if (afi == 1) {
-        if (nh_len != 4 && nh_len != 16 && nh_len != 32) {
-            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 3,
-                        "MP_REACH_NLRI IPv4 next-hop length %u is not "
-                        "4, 16 or 32",
-                        (unsigned)nh_len);
+    /* Next-hop length rules per family (same as the oracle). */
+    if (family == BGPKT_MP_UNICAST) {
+        /* IPv4 unicast takes 4, 16 or 32 bytes (RFC 8950 allows an
+         * IPv6 next hop for IPv4 NLRI), IPv6 unicast takes 16 or
+         * 32. A 32-byte next hop is the global address followed by
+         * the IPv6 link-local address. */
+        if (afi == 1) {
+            if (nh_len != 4 && nh_len != 16 && nh_len != 32) {
+                return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 3,
+                            "MP_REACH_NLRI IPv4 next-hop length %u is "
+                            "not 4, 16 or 32",
+                            (unsigned)nh_len);
+            }
+        } else {
+            if (nh_len != 16 && nh_len != 32) {
+                return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 3,
+                            "MP_REACH_NLRI IPv6 next-hop length %u is "
+                            "not 16 or 32",
+                            (unsigned)nh_len);
+            }
         }
     } else {
-        if (nh_len != 16 && nh_len != 32) {
+        /* VPN next hop (same as the oracle): 12 bytes (zero RD +
+         * IPv4), 24 bytes (zero RD + IPv6 global), or 48 bytes
+         * (zero RD + IPv6 global + zero RD + IPv6 link-local).
+         * Each 8-byte RD slot must be all zero. */
+        if (nh_len != 12 && nh_len != 24 && nh_len != 48) {
             return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 3,
-                        "MP_REACH_NLRI IPv6 next-hop length %u is not "
-                        "16 or 32",
+                        "MP_REACH_NLRI VPN next-hop length %u is not "
+                        "12, 24 or 48",
                         (unsigned)nh_len);
+        }
+        if (!vpn_rd_is_zero(v, 4) ||
+            (nh_len == 48 && !vpn_rd_is_zero(v, 28))) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 4,
+                        "MP_REACH_NLRI VPN next-hop Route "
+                        "Distinguisher must be zero");
         }
     }
     /* The next-hop rules are the same as for the NEXT_HOP attribute
@@ -302,21 +517,54 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
     }
     pos = nlri_start;
     while (pos < vlen) {
-        if (afi == 1) {
-            bgpkt_prefix prefix;
-            rc = parse_prefix(v, &pos, vlen, &prefix, value_off, err);
-            if (rc != BGPKT_OK) {
-                return rc;
+        if (family == BGPKT_MP_UNICAST) {
+            if (afi == 1) {
+                bgpkt_prefix prefix;
+                rc = parse_prefix(v, &pos, vlen, &prefix, value_off,
+                                  err);
+                if (rc != BGPKT_OK) {
+                    return rc;
+                }
+                rc = bgpkt_msg_add_mp_prefix(msg, 1, 0, &prefix, NULL);
+            } else {
+                bgpkt_prefix6 prefix6;
+                rc = parse_prefix6(v, &pos, vlen, &prefix6, value_off,
+                                   err);
+                if (rc != BGPKT_OK) {
+                    return rc;
+                }
+                rc = bgpkt_msg_add_mp_prefix(msg, 1, 1, NULL, &prefix6);
             }
-            rc = bgpkt_msg_add_mp_prefix(msg, 1, 0, &prefix, NULL);
         } else {
-            bgpkt_prefix6 prefix6;
-            rc = parse_prefix6(v, &pos, vlen, &prefix6, value_off,
-                               err);
-            if (rc != BGPKT_OK) {
-                return rc;
+            struct vpn_scratch scratch;
+            bgpkt_error vrc;
+            memset(&scratch, 0, sizeof(scratch));
+            vrc = vpn_parse_nlri(v, &pos, vlen, afi == 2, 0, &scratch,
+                                 value_off, err);
+            if (vrc != BGPKT_OK) {
+                return vrc;
             }
-            rc = bgpkt_msg_add_mp_prefix(msg, 1, 1, NULL, &prefix6);
+            if (afi == 1) {
+                bgpkt_vpn4_nlri entry;
+                entry.labels = scratch.label_count > 0
+                                   ? scratch.labels
+                                   : NULL;
+                entry.label_count = scratch.label_count;
+                entry.rd = scratch.rd;
+                memcpy(entry.prefix.addr, scratch.prefix_addr, 4);
+                entry.prefix.len = scratch.prefix_len;
+                rc = bgpkt_msg_add_mp_vpn(msg, 1, 0, &entry, NULL);
+            } else {
+                bgpkt_vpn6_nlri entry;
+                entry.labels = scratch.label_count > 0
+                                   ? scratch.labels
+                                   : NULL;
+                entry.label_count = scratch.label_count;
+                entry.rd = scratch.rd;
+                memcpy(entry.prefix.addr, scratch.prefix_addr, 16);
+                entry.prefix.len = scratch.prefix_len;
+                rc = bgpkt_msg_add_mp_vpn(msg, 1, 1, NULL, &entry);
+            }
         }
         if (rc != BGPKT_OK) {
             return fail(err, rc, value_off, "out of memory");
@@ -334,6 +582,7 @@ static bgpkt_error decode_mp_unreach(bgpkt_msg *msg, const uint8_t *v,
     uint8_t safi;
     size_t pos;
     bgpkt_error rc;
+    enum bgpkt_mp_family family;
     if (vlen < 3) {
         return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off,
                     "MP_UNREACH_NLRI length %u is below 3",
@@ -341,7 +590,8 @@ static bgpkt_error decode_mp_unreach(bgpkt_msg *msg, const uint8_t *v,
     }
     afi = bgpkt_rd_u16(v);
     safi = v[2];
-    if (!mp_is_unicast(afi, safi)) {
+    family = bgpkt_mp_classify(afi, safi);
+    if (family == BGPKT_MP_RAW) {
         rc = bgpkt_msg_set_mp_raw(msg, 0, afi, safi, NULL, 0, v + 3,
                                   vlen - 3);
         if (rc != BGPKT_OK) {
@@ -355,21 +605,50 @@ static bgpkt_error decode_mp_unreach(bgpkt_msg *msg, const uint8_t *v,
     }
     pos = 3;
     while (pos < vlen) {
-        if (afi == 1) {
-            bgpkt_prefix prefix;
-            rc = parse_prefix(v, &pos, vlen, &prefix, value_off, err);
-            if (rc != BGPKT_OK) {
-                return rc;
+        if (family == BGPKT_MP_UNICAST) {
+            if (afi == 1) {
+                bgpkt_prefix prefix;
+                rc = parse_prefix(v, &pos, vlen, &prefix, value_off,
+                                  err);
+                if (rc != BGPKT_OK) {
+                    return rc;
+                }
+                rc = bgpkt_msg_add_mp_prefix(msg, 0, 0, &prefix, NULL);
+            } else {
+                bgpkt_prefix6 prefix6;
+                rc = parse_prefix6(v, &pos, vlen, &prefix6, value_off,
+                                   err);
+                if (rc != BGPKT_OK) {
+                    return rc;
+                }
+                rc = bgpkt_msg_add_mp_prefix(msg, 0, 1, NULL, &prefix6);
             }
-            rc = bgpkt_msg_add_mp_prefix(msg, 0, 0, &prefix, NULL);
         } else {
-            bgpkt_prefix6 prefix6;
-            rc = parse_prefix6(v, &pos, vlen, &prefix6, value_off,
-                               err);
-            if (rc != BGPKT_OK) {
-                return rc;
+            struct vpn_scratch scratch;
+            bgpkt_error vrc;
+            memset(&scratch, 0, sizeof(scratch));
+            vrc = vpn_parse_nlri(v, &pos, vlen, afi == 2, 1, &scratch,
+                                 value_off, err);
+            if (vrc != BGPKT_OK) {
+                return vrc;
             }
-            rc = bgpkt_msg_add_mp_prefix(msg, 0, 1, NULL, &prefix6);
+            if (afi == 1) {
+                bgpkt_vpn4_nlri entry;
+                entry.labels = NULL;
+                entry.label_count = 0;
+                entry.rd = scratch.rd;
+                memcpy(entry.prefix.addr, scratch.prefix_addr, 4);
+                entry.prefix.len = scratch.prefix_len;
+                rc = bgpkt_msg_add_mp_vpn(msg, 0, 0, &entry, NULL);
+            } else {
+                bgpkt_vpn6_nlri entry;
+                entry.labels = NULL;
+                entry.label_count = 0;
+                entry.rd = scratch.rd;
+                memcpy(entry.prefix.addr, scratch.prefix_addr, 16);
+                entry.prefix.len = scratch.prefix_len;
+                rc = bgpkt_msg_add_mp_vpn(msg, 0, 1, NULL, &entry);
+            }
         }
         if (rc != BGPKT_OK) {
             return fail(err, rc, value_off, "out of memory");
