@@ -432,6 +432,12 @@ bgpkt_error bgpkt_update_add_attribute_raw(bgpkt_msg *msg, uint8_t flags,
     if ((flags & 0x0Fu) != 0) {
         return BGPKT_ERR_BAD_ATTRIBUTE;
     }
+    if ((flags & 0x80u) == 0) {
+        /* The decoder rejects an unknown attribute without the
+         * Optional bit ("unknown well-known attribute"), so the
+         * builder must not construct one. */
+        return BGPKT_ERR_BAD_ATTRIBUTE;
+    }
     if (update_has_attr(msg, type)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }

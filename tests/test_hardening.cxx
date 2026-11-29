@@ -3,6 +3,7 @@
  * bug found by the exploit sweep: the hostile input, the expected
  * rejection, and (for the allocator tests) the message left
  * unchanged after a failed setter. */
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -88,6 +89,60 @@ TEST(Hardening, AsPathSegmentCountOver255) {
               BGPKT_ERR_BAD_AS_PATH);
     EXPECT_EQ(bgpkt_update_as_path(msg), nullptr);
     EXPECT_EQ(bgpkt_update_attr_count(msg), 0u);
+    bgpkt_msg_free(msg);
+}
+
+
+/* BUG B: bgpkt_update_add_attribute_raw accepted an unknown
+ * attribute type without the Optional bit, but the decoder
+ * rejects exactly that ("unknown well-known attribute"). The
+ * builder could construct a message its own decoder refuses. */
+TEST(Hardening, RawAttributeRequiresOptionalBit) {
+    bgpkt_msg *msg = NewUpdate();
+    ASSERT_NE(msg, nullptr);
+    const std::array<uint8_t, 4> value = {1, 2, 3, 4};
+    /* Unknown type 200 with no Optional bit: the decoder rejects
+     * this, so the builder must too. */
+    EXPECT_EQ(bgpkt_update_add_attribute_raw(msg, 0x00, 200,
+                                            value.data(), value.size()),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+    EXPECT_EQ(bgpkt_update_add_attribute_raw(msg, 0x40, 200,
+                                            value.data(), value.size()),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+    /* The extended-length bit is not the Optional bit. */
+    EXPECT_EQ(bgpkt_update_add_attribute_raw(msg, 0x10, 200,
+                                            value.data(), value.size()),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+    /* With the Optional bit the attribute is accepted, encodes,
+     * and decodes back. */
+    EXPECT_EQ(bgpkt_update_add_attribute_raw(msg, 0x80, 200,
+                                            value.data(), value.size()),
+              BGPKT_OK);
+    EXPECT_EQ(bgpkt_update_attr_count(msg), 1u);
+    const bgpkt_attr *attr = bgpkt_update_find_attr(msg, 200);
+    ASSERT_NE(attr, nullptr);
+    EXPECT_EQ(attr->flags, 0x80);
+    EXPECT_EQ(attr->value_len, 4u);
+    EXPECT_EQ(memcmp(attr->value, value.data(), 4), 0);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Hardening, RawAttributeOptionalBitVariants) {
+    bgpkt_msg *msg = NewUpdate();
+    ASSERT_NE(msg, nullptr);
+    const std::array<uint8_t, 4> value = {1, 2, 3, 4};
+    /* Optional+transitive is fine. */
+    EXPECT_EQ(bgpkt_update_add_attribute_raw(msg, 0xC0, 200,
+                                            value.data(), value.size()),
+              BGPKT_OK);
+    /* A typed type stays rejected through the raw setter. */
+    EXPECT_EQ(bgpkt_update_add_attribute_raw(msg, 0x40, 1,
+                                            value.data(), value.size()),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+    /* Unused flag bits stay rejected. */
+    EXPECT_EQ(bgpkt_update_add_attribute_raw(msg, 0x81, 201,
+                                            value.data(), value.size()),
+              BGPKT_ERR_BAD_ATTRIBUTE);
     bgpkt_msg_free(msg);
 }
 
