@@ -2,6 +2,7 @@
  * RFC 4364 / RFC 8277; AFI 25, SAFI 70, RFC 7432 / RFC 9136 /
  * RFC 9251; AFI 1, SAFI 133, RFC 8955): decode, accessors, encode
  * round-trip, builders, and the hostile-input rejections. */
+#include <array>
 #include <cstring>
 #include <vector>
 
@@ -185,9 +186,9 @@ bgpkt_msg *NewUpdateWithOriginAsPath() {
 }
 
 void ExpectRd(const bgpkt_rd &rd, uint16_t type,
-              const uint8_t value[6]) {
+              const std::array<uint8_t, 6> &value) {
     EXPECT_EQ(rd.type, type);
-    EXPECT_EQ(memcmp(rd.value, value, 6), 0);
+    EXPECT_EQ(memcmp(rd.value, value.data(), 6), 0);
 }
 
 void ExpectPrefix4(const bgpkt_prefix &p, uint8_t len, uint8_t a,
@@ -200,9 +201,9 @@ void ExpectPrefix4(const bgpkt_prefix &p, uint8_t len, uint8_t a,
 }
 
 void ExpectPrefix6(const bgpkt_prefix6 &p, uint8_t len,
-                   const uint8_t addr[16]) {
+                   const std::array<uint8_t, 16> &addr) {
     EXPECT_EQ(p.len, len);
-    EXPECT_EQ(memcmp(p.addr, addr, 16), 0);
+    EXPECT_EQ(memcmp(p.addr, addr.data(), 16), 0);
 }
 
 }  // namespace
@@ -234,7 +235,7 @@ TEST(Vpn, ReachVpn4Decodes) {
     EXPECT_EQ(reach->vpn4[0].labels[0].traffic_class, 0u);
     EXPECT_NE(reach->vpn4[0].labels[0].bottom_of_stack, 0);
     ExpectRd(reach->vpn4[0].rd, 0,
-             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+             {0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
     ExpectPrefix4(reach->vpn4[0].prefix, 24, 0xC6, 0x33, 0x64, 0x00);
     /* Entry 2: labels [16, 200 tc 1], RD type 1, 203.0.113.0/24. */
     EXPECT_EQ(reach->vpn4[1].label_count, 2u);
@@ -246,7 +247,7 @@ TEST(Vpn, ReachVpn4Decodes) {
     EXPECT_EQ(reach->vpn4[1].labels[1].traffic_class, 1u);
     EXPECT_NE(reach->vpn4[1].labels[1].bottom_of_stack, 0);
     ExpectRd(reach->vpn4[1].rd, 1,
-             (const uint8_t[6]){0xC0, 0x00, 0x02, 0x00, 0x00, 0x07});
+             {0xC0, 0x00, 0x02, 0x00, 0x00, 0x07});
     ExpectPrefix4(reach->vpn4[1].prefix, 24, 0xCB, 0x00, 0x71, 0x00);
     EXPECT_EQ(Encode(msg),
               std::vector<uint8_t>(kUpdateMpReachVpn4,
@@ -280,9 +281,9 @@ TEST(Vpn, ReachVpn6Decodes) {
     EXPECT_EQ(reach->vpn6[0].labels[0].traffic_class, 2u);
     EXPECT_NE(reach->vpn6[0].labels[0].bottom_of_stack, 0);
     ExpectRd(reach->vpn6[0].rd, 2,
-             (const uint8_t[6]){0x00, 0x00, 0xFD, 0xE9, 0x00, 0xC8});
+             {0x00, 0x00, 0xFD, 0xE9, 0x00, 0xC8});
     ExpectPrefix6(reach->vpn6[0].prefix, 48,
-                  (const uint8_t[16]){0x20, 0x01, 0x0D, 0xB8, 0x00,
+                  {0x20, 0x01, 0x0D, 0xB8, 0x00,
                                       0x01, 0x00, 0x00, 0x00, 0x00,
                                       0x00, 0x00, 0x00, 0x00, 0x00,
                                       0x00});
@@ -306,7 +307,7 @@ TEST(Vpn, UnreachVpn4Decodes) {
     EXPECT_EQ(unreach->vpn4[0].label_count, 0u);
     EXPECT_EQ(unreach->vpn4[0].labels, nullptr);
     ExpectRd(unreach->vpn4[0].rd, 0,
-             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+             {0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
     ExpectPrefix4(unreach->vpn4[0].prefix, 24, 0xC6, 0x33, 0x64, 0x00);
     EXPECT_EQ(Encode(msg),
               std::vector<uint8_t>(kUpdateMpUnreachVpn4,
@@ -330,9 +331,9 @@ TEST(Vpn, UnreachVpn6EchoedStackDiscarded) {
     EXPECT_EQ(unreach->vpn6[0].label_count, 0u);
     EXPECT_EQ(unreach->vpn6[0].labels, nullptr);
     ExpectRd(unreach->vpn6[0].rd, 0,
-             (const uint8_t[6]){0xFD, 0xEA, 0x00, 0x00, 0x00, 0x05});
+             {0xFD, 0xEA, 0x00, 0x00, 0x00, 0x05});
     ExpectPrefix6(unreach->vpn6[0].prefix, 48,
-                  (const uint8_t[16]){0x20, 0x01, 0x0D, 0xB8, 0x00,
+                  {0x20, 0x01, 0x0D, 0xB8, 0x00,
                                       0x02, 0x00, 0x00, 0x00, 0x00,
                                       0x00, 0x00, 0x00, 0x00, 0x00,
                                       0x00});
@@ -949,7 +950,7 @@ TEST(Evpn, ReachDecodes) {
 
     EXPECT_EQ(routes[0].type, 1);
     ExpectRd(routes[0].u.ead.rd, 0,
-             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+             {0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
     EXPECT_EQ(memcmp(routes[0].u.ead.esi, esi1, 10), 0);
     EXPECT_EQ(routes[0].u.ead.ethernet_tag, 100u);
     EXPECT_EQ(routes[0].u.ead.label.label, 500u);
@@ -958,7 +959,7 @@ TEST(Evpn, ReachDecodes) {
 
     EXPECT_EQ(routes[1].type, 2);
     ExpectRd(routes[1].u.mac_ip.rd, 1,
-             (const uint8_t[6]){0xC0, 0x00, 0x02, 0x00, 0x00, 0x07});
+             {0xC0, 0x00, 0x02, 0x00, 0x00, 0x07});
     EXPECT_EQ(routes[1].u.mac_ip.ethernet_tag, 200u);
     EXPECT_EQ(memcmp(routes[1].u.mac_ip.esi, kZeroEsi, 10), 0);
     const uint8_t mac[6] = {0x02, 0, 0, 0, 0, 0x01};
@@ -973,7 +974,7 @@ TEST(Evpn, ReachDecodes) {
 
     EXPECT_EQ(routes[2].type, 3);
     ExpectRd(routes[2].u.imet.rd, 0,
-             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+             {0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
     EXPECT_EQ(routes[2].u.imet.ethernet_tag, 300u);
     EXPECT_EQ(routes[2].u.imet.originator_ip_len, 4);
     const uint8_t orig[4] = {0xC0, 0x00, 0x02, 0x01};
@@ -981,7 +982,7 @@ TEST(Evpn, ReachDecodes) {
 
     EXPECT_EQ(routes[3].type, 5);
     ExpectRd(routes[3].u.ip_prefix.rd, 0,
-             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+             {0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
     EXPECT_EQ(routes[3].u.ip_prefix.ethernet_tag, 400u);
     EXPECT_EQ(memcmp(routes[3].u.ip_prefix.esi, esi2, 10), 0);
     EXPECT_EQ(routes[3].u.ip_prefix.prefix_is_v6, 0);
@@ -994,7 +995,7 @@ TEST(Evpn, ReachDecodes) {
 
     EXPECT_EQ(routes[4].type, 6);
     ExpectRd(routes[4].u.smet.rd, 0,
-             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+             {0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
     EXPECT_EQ(routes[4].u.smet.ethernet_tag, 500u);
     EXPECT_EQ(routes[4].u.smet.source_ip_len, 4);
     const uint8_t src[4] = {0xCB, 0x00, 0x71, 0x01};
@@ -1032,7 +1033,7 @@ TEST(Evpn, UnreachDecodes) {
 
     EXPECT_EQ(routes[0].type, 2);
     ExpectRd(routes[0].u.mac_ip.rd, 0,
-             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+             {0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
     EXPECT_EQ(routes[0].u.mac_ip.ethernet_tag, 200u);
     EXPECT_EQ(memcmp(routes[0].u.mac_ip.esi, esi1, 10), 0);
     const uint8_t mac[6] = {0x02, 0, 0, 0, 0, 0x02};
@@ -1043,7 +1044,7 @@ TEST(Evpn, UnreachDecodes) {
 
     EXPECT_EQ(routes[1].type, 4);
     ExpectRd(routes[1].u.es.rd, 0,
-             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+             {0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
     EXPECT_EQ(memcmp(routes[1].u.es.esi, esi1, 10), 0);
     EXPECT_EQ(routes[1].u.es.originator_ip_len, 16);
     const uint8_t orig6[16] = {0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01};
