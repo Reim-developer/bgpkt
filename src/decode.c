@@ -692,6 +692,28 @@ static bgpkt_error parse_attr_header(const uint8_t *bytes, size_t pos,
     return BGPKT_OK;
 }
 
+/* Require ORIGIN and AS_PATH (and NEXT_HOP when want_next_hop is
+ * set) whenever the named NLRI family is present. The label is part
+ * of the error message, so "NLRI" and "MP_REACH_NLRI" produce the
+ * same messages the inline checks did. */
+static bgpkt_error require_attrs(bgpkt_msg *msg, const char *label,
+                                 int want_next_hop, size_t offset,
+                                 bgpkt_decode_error *err) {
+    if (!msg->has_origin) {
+        return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, offset,
+                    "%s present but ORIGIN is missing", label);
+    }
+    if (!msg->has_as_path) {
+        return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, offset,
+                    "%s present but AS_PATH is missing", label);
+    }
+    if (want_next_hop && !msg->has_next_hop) {
+        return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, offset,
+                    "%s present but NEXT_HOP is missing", label);
+    }
+    return BGPKT_OK;
+}
+
 static bgpkt_error decode_update(bgpkt_msg *msg, const uint8_t *bytes,
                                  size_t len, bgpkt_decode_error *err) {
     size_t body_len = len - BGPKT_HEADER_LEN;
@@ -771,17 +793,9 @@ static bgpkt_error decode_update(bgpkt_msg *msg, const uint8_t *bytes,
         }
     }
     if (msg->nlri_count > 0) {
-        if (!msg->has_origin) {
-            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, aend,
-                        "NLRI present but ORIGIN is missing");
-        }
-        if (!msg->has_as_path) {
-            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, aend,
-                        "NLRI present but AS_PATH is missing");
-        }
-        if (!msg->has_next_hop) {
-            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, aend,
-                        "NLRI present but NEXT_HOP is missing");
+        rc = require_attrs(msg, "NLRI", 1, aend, err);
+        if (rc != BGPKT_OK) {
+            return rc;
         }
     }
     if (bgpkt_msg_mp_has_nlri(msg, 1)) {
@@ -790,13 +804,9 @@ static bgpkt_error decode_update(bgpkt_msg *msg, const uint8_t *bytes,
          * End-of-RIB marker) is exempt. The NEXT_HOP attribute is
          * not required here: MP_REACH carries its own next hop, and
          * a message with no body NLRI SHOULD NOT carry NEXT_HOP. */
-        if (!msg->has_origin) {
-            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, aend,
-                        "MP_REACH_NLRI present but ORIGIN is missing");
-        }
-        if (!msg->has_as_path) {
-            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, aend,
-                        "MP_REACH_NLRI present but AS_PATH is missing");
+        rc = require_attrs(msg, "MP_REACH_NLRI", 0, aend, err);
+        if (rc != BGPKT_OK) {
+            return rc;
         }
     }
     return BGPKT_OK;
