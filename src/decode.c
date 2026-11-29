@@ -620,6 +620,78 @@ static bgpkt_error decode_notification(bgpkt_msg *msg, const uint8_t *bytes,
     return BGPKT_OK;
 }
 
+/* A parsed path-attribute header: flags, type, value length and the
+ * offset of the value within the message. */
+struct attr_header {
+    uint8_t flags;
+    uint8_t type;
+    size_t vlen;
+    size_t value_off;
+};
+
+/* Parse one path-attribute header at pos within [pos, aend): flags,
+ * type, value length and value offset. Also validates the flags
+ * against the attribute type and rejects duplicates. On failure
+ * reports the error at pos (the attribute start). */
+static bgpkt_error parse_attr_header(const uint8_t *bytes, size_t pos,
+                                     size_t aend, bgpkt_msg *msg,
+                                     bgpkt_decode_error *err,
+                                     struct attr_header *out) {
+    size_t i;
+    out->flags = 0;
+    out->type = 0;
+    out->vlen = 0;
+    out->value_off = 0;
+    if (aend - pos < 2) {
+        return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, pos,
+                    "attribute header truncated");
+    }
+    out->flags = bytes[pos];
+    out->type = bytes[pos + 1];
+    if ((out->flags & 0x0Fu) != 0) {
+        return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, pos,
+                    "attribute has unused flag bits set");
+    }
+    if (bgpkt_attr_is_typed(out->type)) {
+        if ((uint8_t)(out->flags & ~0x10u) !=
+            bgpkt_attr_expected_flags(out->type)) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, pos,
+                        "attribute type %u has wrong flags 0x%02x",
+                        out->type, out->flags);
+        }
+    } else if ((out->flags & 0x80u) == 0) {
+        return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, pos,
+                    "unknown well-known attribute type %u", out->type);
+    }
+    for (i = 0; i < msg->attr_count; i++) {
+        if (msg->attrs[i].type == out->type) {
+            return fail(err, BGPKT_ERR_DUPLICATE_ATTRIBUTE, pos,
+                        "duplicate attribute type %u", out->type);
+        }
+    }
+    if ((out->flags & 0x10u) != 0) {
+        if (aend - pos < 4) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, pos,
+                        "extended attribute length truncated");
+        }
+        out->vlen = bgpkt_rd_u16(bytes + pos + 2);
+        out->value_off = pos + 4;
+    } else {
+        if (aend - pos < 3) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, pos,
+                        "attribute length truncated");
+        }
+        out->vlen = bytes[pos + 2];
+        out->value_off = pos + 3;
+    }
+    if (aend - out->value_off < out->vlen) {
+        return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, pos,
+                    "attribute length %u overruns the attribute block",
+                    (unsigned)out->vlen);
+    }
+    return BGPKT_OK;
+}
+
 static bgpkt_error decode_update(bgpkt_msg *msg, const uint8_t *bytes,
                                  size_t len, bgpkt_decode_error *err) {
     size_t body_len = len - BGPKT_HEADER_LEN;
@@ -666,74 +738,25 @@ static bgpkt_error decode_update(bgpkt_msg *msg, const uint8_t *bytes,
     }
     pos = astart;
     while (pos < aend) {
+        struct attr_header hdr;
         size_t attr_start = pos;
-        uint8_t flags;
-        uint8_t type;
-        size_t vlen;
-        size_t value_off;
-        size_t i;
-        if (aend - pos < 2) {
-            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
-                        "attribute header truncated");
+        rc = parse_attr_header(bytes, pos, aend, msg, err, &hdr);
+        if (rc != BGPKT_OK) {
+            return rc;
         }
-        flags = bytes[pos];
-        type = bytes[pos + 1];
-        if ((flags & 0x0Fu) != 0) {
-            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
-                        "attribute has unused flag bits set");
-        }
-        if (bgpkt_attr_is_typed(type)) {
-            if ((uint8_t)(flags & ~0x10u) !=
-                bgpkt_attr_expected_flags(type)) {
-                return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
-                            "attribute type %u has wrong flags 0x%02x",
-                            type, flags);
-            }
-        } else if ((flags & 0x80u) == 0) {
-            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
-                        "unknown well-known attribute type %u", type);
-        }
-        for (i = 0; i < msg->attr_count; i++) {
-            if (msg->attrs[i].type == type) {
-                return fail(err, BGPKT_ERR_DUPLICATE_ATTRIBUTE,
-                            attr_start,
-                            "duplicate attribute type %u", type);
-            }
-        }
-        if ((flags & 0x10u) != 0) {
-            if (aend - pos < 4) {
-                return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
-                            "extended attribute length truncated");
-            }
-            vlen = bgpkt_rd_u16(bytes + pos + 2);
-            value_off = pos + 4;
-        } else {
-            if (aend - pos < 3) {
-                return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
-                            "attribute length truncated");
-            }
-            vlen = bytes[pos + 2];
-            value_off = pos + 3;
-        }
-        if (aend - value_off < vlen) {
-            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
-                        "attribute length %u overruns the attribute "
-                        "block",
-                        (unsigned)vlen);
-        }
-        if (bgpkt_attr_is_typed(type)) {
-            rc = decode_typed_attr(msg, type, bytes + value_off, vlen,
-                                   value_off, msg->as4, err);
+        if (bgpkt_attr_is_typed(hdr.type)) {
+            rc = decode_typed_attr(msg, hdr.type, bytes + hdr.value_off,
+                                   hdr.vlen, hdr.value_off, msg->as4, err);
             if (rc != BGPKT_OK) {
                 return rc;
             }
         }
-        rc = bgpkt_msg_add_attr(msg, flags, type, bytes + value_off,
-                                vlen);
+        rc = bgpkt_msg_add_attr(msg, hdr.flags, hdr.type,
+                                bytes + hdr.value_off, hdr.vlen);
         if (rc != BGPKT_OK) {
             return fail(err, rc, attr_start, "out of memory");
         }
-        pos = value_off + vlen;
+        pos = hdr.value_off + hdr.vlen;
     }
     pos = aend;
     while (pos < len) {
