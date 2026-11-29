@@ -140,6 +140,15 @@ static void dump_notification(const bgpkt_msg *msg) {
     printf("\n");
 }
 
+static void dump_route_refresh(const bgpkt_msg *msg) {
+    printf("ROUTE-REFRESH afi=%u subtype=%u (%s) safi=%u\n",
+           bgpkt_route_refresh_afi(msg),
+           bgpkt_route_refresh_subtype(msg),
+           bgpkt_route_refresh_subtype_name(
+               bgpkt_route_refresh_subtype(msg)),
+           bgpkt_route_refresh_safi(msg));
+}
+
 static int hex_value(int c) {
     if (c >= '0' && c <= '9') {
         return c - '0';
@@ -270,6 +279,9 @@ int main(int argc, char **argv) {
         break;
     case BGPKT_MSG_NOTIFICATION:
         dump_notification(msg);
+        break;
+    case BGPKT_MSG_ROUTE_REFRESH:
+        dump_route_refresh(msg);
         break;
     case BGPKT_MSG_KEEPALIVE:
         printf("KEEPALIVE\n");

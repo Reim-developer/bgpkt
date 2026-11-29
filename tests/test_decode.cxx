@@ -34,9 +34,9 @@ void DecodeFailsAt(const uint8_t *bytes, size_t len, bgpkt_error code,
 }  // namespace
 
 TEST(Decode, VersionAndStrerror) {
-    EXPECT_STREQ(bgpkt_version_string(), "0.1.0");
+    EXPECT_STREQ(bgpkt_version_string(), "0.2.0");
     EXPECT_EQ(BGPKT_VERSION_MAJOR, 0);
-    EXPECT_EQ(BGPKT_VERSION_MINOR, 1);
+    EXPECT_EQ(BGPKT_VERSION_MINOR, 2);
     EXPECT_EQ(BGPKT_VERSION_PATCH, 0);
     EXPECT_NE(bgpkt_strerror(BGPKT_OK), nullptr);
     EXPECT_NE(bgpkt_strerror(BGPKT_ERR_BAD_MARKER), nullptr);
@@ -138,10 +138,10 @@ TEST(Decode, UnknownType) {
     DecodeFailsAt(v.data(), v.size(), BGPKT_ERR_BAD_TYPE, 18);
 }
 
-TEST(Decode, RouteRefreshIsUnsupportedNotBadType) {
+TEST(Decode, UnknownTypeIsBadType) {
     std::vector<uint8_t> v(kKeepalive, kKeepalive + sizeof(kKeepalive));
-    v[18] = 5;
-    DecodeFailsAt(v.data(), v.size(), BGPKT_ERR_UNSUPPORTED, 18);
+    v[18] = 6;
+    DecodeFailsAt(v.data(), v.size(), BGPKT_ERR_BAD_TYPE, 18);
 }
 
 TEST(Decode, NullOutIsInvalid) {

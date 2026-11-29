@@ -1,4 +1,5 @@
-/* bgpkt decode: common header, OPEN, UPDATE, NOTIFICATION, KEEPALIVE.
+/* bgpkt decode: common header, OPEN, UPDATE, NOTIFICATION, KEEPALIVE,
+ * ROUTE-REFRESH.
  *
  * Error discipline: every failure reports the error code and the byte
  * offset where it was detected. Running out of bytes mid-structure is
@@ -367,6 +368,30 @@ static bgpkt_error decode_open(bgpkt_msg *msg, const uint8_t *bytes,
     return BGPKT_OK;
 }
 
+static bgpkt_error decode_route_refresh(bgpkt_msg *msg,
+                                        const uint8_t *bytes, size_t len,
+                                        bgpkt_decode_error *err) {
+    size_t body_len = len - BGPKT_HEADER_LEN;
+    /* The base body is AFI (2) + subtype (1) + SAFI (1). A longer
+     * body is an RFC 5291 ORF section, which v0.2.0 does not decode:
+     * reject it rather than silently dropping the ORF bytes. */
+    if (body_len < 4) {
+        return fail(err, BGPKT_ERR_TRUNCATED, len,
+                    "ROUTE-REFRESH body is %u bytes, need 4",
+                    (unsigned)body_len);
+    }
+    if (body_len > 4) {
+        return fail(err, BGPKT_ERR_BAD_LENGTH, BGPKT_HEADER_LEN + 4,
+                    "ROUTE-REFRESH body is %u bytes, expected 4 "
+                    "(ORF sections are not decoded)",
+                    (unsigned)body_len);
+    }
+    msg->rr_afi = bgpkt_rd_u16(bytes + 19);
+    msg->rr_subtype = bytes[21];
+    msg->rr_safi = bytes[22];
+    return BGPKT_OK;
+}
+
 static bgpkt_error decode_notification(bgpkt_msg *msg, const uint8_t *bytes,
                                        size_t len,
                                        bgpkt_decode_error *err) {
@@ -579,11 +604,7 @@ bgpkt_error bgpkt_decode_with_opts(const uint8_t *bytes, size_t len,
                     total, (unsigned)len);
     }
     type = bytes[18];
-    if (type == 5) {
-        return fail(err, BGPKT_ERR_UNSUPPORTED, 18,
-                    "ROUTE-REFRESH is not decoded in this version");
-    }
-    if (type < 1 || type > 4) {
+    if (type < 1 || type > 5) {
         return fail(err, BGPKT_ERR_BAD_TYPE, 18,
                     "unknown message type %u", type);
     }
@@ -606,6 +627,9 @@ bgpkt_error bgpkt_decode_with_opts(const uint8_t *bytes, size_t len,
         break;
     case 3:
         rc = decode_notification(msg, bytes, len, err);
+        break;
+    case 5:
+        rc = decode_route_refresh(msg, bytes, len, err);
         break;
     default: /* KEEPALIVE: no body */
         rc = BGPKT_OK;

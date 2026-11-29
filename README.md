@@ -1,10 +1,10 @@
 # bgpkt
 
-Strict BGP-4 wire codec in C99 (RFC 4271, RFC 6793).
+Strict BGP-4 wire codec in C99 (RFC 4271, RFC 6793, RFC 4760).
 
 Bytes in, typed message out, and back. Decode and encode OPEN,
-UPDATE, KEEPALIVE and NOTIFICATION messages. No sockets, no
-session, no RIB, no best-path selection: a codec only.
+UPDATE, KEEPALIVE, NOTIFICATION and ROUTE-REFRESH messages. No
+sockets, no session, no RIB, no best-path selection: a codec only.
 
 ## What it does
 
@@ -31,9 +31,11 @@ session, no RIB, no best-path selection: a codec only.
 
 ## What it does not do
 
-ROUTE-REFRESH (type 5) decodes to `BGPKT_ERR_UNSUPPORTED` in
-v0.1.0. MP-BGP, EVPN, FlowSpec, Add-Path, sockets, FSM/session,
-RIB, RPKI, BMP and MRT are out of scope.
+MP-BGP NLRI for address families beyond IPv4/IPv6 unicast is
+carried as validated raw bytes, not parsed (EVPN, FlowSpec, VPN,
+BGP-LS). ORF sections in ROUTE-REFRESH (RFC 5291) are rejected,
+not decoded. Add-Path, sockets, FSM/session, RIB, RPKI, BMP and
+MRT are out of scope.
 
 ## Build
 

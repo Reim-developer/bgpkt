@@ -101,6 +101,10 @@ struct bgpkt_msg {
     uint8_t notif_subcode;
     uint8_t *notif_data;
     size_t notif_data_len;
+    /* ROUTE-REFRESH (RFC 2918, RFC 7313) */
+    uint16_t rr_afi;
+    uint8_t rr_subtype;
+    uint8_t rr_safi;
 };
 
 /* Message lifecycle and growth helpers (msg.c). */

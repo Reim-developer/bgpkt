@@ -117,4 +117,33 @@ static const uint8_t kUpdateEmptyAsPath[] = {
     0x00, 0x40, 0x02, 0x00, 0x40, 0x03, 0x04, 0xC0, 0x00, 0x02, 0x01,
     0x08, 0x0A};
 
+/* ROUTE-REFRESH, normal (subtype 0), AFI 1, SAFI 1. */
+static const uint8_t kRouteRefresh[] = {BGPKT_M, 0x00, 0x17, 0x05, 0x00,
+                                        0x01, 0x00, 0x01};
+
+/* ROUTE-REFRESH, Beginning of Route Refresh (subtype 1, RFC 7313),
+ * AFI 2, SAFI 1. */
+static const uint8_t kRouteRefreshBorr[] = {BGPKT_M, 0x00, 0x17, 0x05,
+                                            0x00, 0x02, 0x01, 0x01};
+
+/* ROUTE-REFRESH, End of Route Refresh (subtype 2, RFC 7313),
+ * AFI 1, SAFI 1. */
+static const uint8_t kRouteRefreshEorr[] = {BGPKT_M, 0x00, 0x17, 0x05,
+                                            0x00, 0x01, 0x02, 0x01};
+
+/* ROUTE-REFRESH with an unknown subtype (7): stored and re-encoded
+ * raw. AFI 1, SAFI 1. */
+static const uint8_t kRouteRefreshSubtype7[] = {
+    BGPKT_M, 0x00, 0x17, 0x05, 0x00, 0x01, 0x07, 0x01};
+
+/* ROUTE-REFRESH with a 2-byte body (truncated). */
+static const uint8_t kRouteRefreshShort[] = {BGPKT_M, 0x00, 0x15, 0x05,
+                                             0x00, 0x01};
+
+/* ROUTE-REFRESH with an ORF section (body 8 bytes, RFC 5291):
+ * AFI 1, subtype 0, SAFI 1, then 4 ORF bytes. v0.2.0 rejects it. */
+static const uint8_t kRouteRefreshOrf[] = {
+    BGPKT_M, 0x00, 0x1B, 0x05, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x00};
+
 #endif /* BGPKT_TEST_VECTORS_H */

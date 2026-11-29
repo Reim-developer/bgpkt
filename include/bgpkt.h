@@ -17,5 +17,6 @@
 #include "bgpkt/decode.h"
 #include "bgpkt/open.h"
 #include "bgpkt/update.h"
+#include "bgpkt/route_refresh.h"
 
 #endif /* BGPKT_H */

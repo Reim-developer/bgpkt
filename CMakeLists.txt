@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
-project(bgpkt VERSION 0.1.0 LANGUAGES C CXX)
+project(bgpkt VERSION 0.2.0 LANGUAGES C CXX)
 
 add_library(bgpkt src/alloc.c src/error.c src/version.c src/msg.c
-    src/decode.c src/open.c src/update.c src/encode.c)
+    src/decode.c src/open.c src/update.c src/encode.c src/route_refresh.c)
 target_include_directories(bgpkt PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
@@ -63,6 +63,7 @@ if(BGPKT_BUILD_TESTS)
         tests/test_update.cxx
         tests/test_encode.cxx
         tests/test_adversarial.cxx
+        tests/test_route_refresh.cxx
     )
     target_link_libraries(bgpkt_tests PRIVATE bgpkt GTest::gtest_main)
     if(MSVC)

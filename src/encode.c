@@ -131,6 +131,9 @@ bgpkt_error bgpkt_encode(const bgpkt_msg *msg,
     case BGPKT_MSG_NOTIFICATION:
         body_len = 2 + msg->notif_data_len;
         break;
+    case BGPKT_MSG_ROUTE_REFRESH:
+        body_len = 4;
+        break;
     case BGPKT_MSG_OPEN:
         rc = encode_validate_open(msg);
         if (rc != BGPKT_OK) {
@@ -249,6 +252,12 @@ bgpkt_error bgpkt_encode(const bgpkt_msg *msg,
             memcpy(buf + pos + 2, msg->notif_data, msg->notif_data_len);
         }
         pos += 2 + msg->notif_data_len;
+        break;
+    case BGPKT_MSG_ROUTE_REFRESH:
+        bgpkt_wr_u16(buf + pos, msg->rr_afi);
+        buf[pos + 2] = msg->rr_subtype;
+        buf[pos + 3] = msg->rr_safi;
+        pos += 4;
         break;
     default:
         break;

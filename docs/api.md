@@ -44,7 +44,7 @@ prefix. The library is C99, dependency-free, and builds with
 | `BGPKT_ERR_NOSPACE` | -11 | allocation failure |
 | `BGPKT_ERR_INVALID` | -12 | invalid argument |
 | `BGPKT_ERR_BAD_HOLD_TIME` | -13 | OPEN hold time is 1 or 2 |
-| `BGPKT_ERR_UNSUPPORTED` | -14 | message type not decoded in this version (ROUTE-REFRESH) |
+| `BGPKT_ERR_UNSUPPORTED` | -14 | reserved; no message type currently returns it |
 
 `bgpkt_strerror()` returns a short message for a code, never
 `NULL`. `bgpkt_decode` fills a `bgpkt_decode_error` (when
@@ -83,7 +83,7 @@ field must equal `len`, and `len` must be 19..4096.
 
 Message kinds match the wire type numbers: `BGPKT_MSG_OPEN = 1`,
 `BGPKT_MSG_UPDATE = 2`, `BGPKT_MSG_NOTIFICATION = 3`,
-`BGPKT_MSG_KEEPALIVE = 4`.
+`BGPKT_MSG_KEEPALIVE = 4`, `BGPKT_MSG_ROUTE_REFRESH = 5`.
 
 Encode is a validation pass too: a message that breaks the wire
 rules (missing required attributes, duplicate attributes, bad
@@ -201,6 +201,27 @@ does not fit the selected width is `BGPKT_ERR_BAD_ATTRIBUTE`.
 `bgpkt_update_add_attribute_raw()` rejects well-known types 1-7
 (use the typed setters) and flags with unused low bits set.
 
+## ROUTE-REFRESH
+
+```c
+bgpkt_error bgpkt_msg_new_route_refresh(const bgpkt_allocator *alloc,
+                                        uint16_t afi, uint8_t subtype,
+                                        uint8_t safi, bgpkt_msg **out);
+uint16_t bgpkt_route_refresh_afi(const bgpkt_msg *msg);
+uint8_t bgpkt_route_refresh_subtype(const bgpkt_msg *msg);
+uint8_t bgpkt_route_refresh_safi(const bgpkt_msg *msg);
+const char *bgpkt_route_refresh_subtype_name(uint8_t subtype);
+```
+
+A ROUTE-REFRESH body is AFI (2), subtype (1), SAFI (1). Subtype 0
+is a normal refresh (RFC 2918), 1 is Beginning of Route Refresh and
+2 is End of Route Refresh (RFC 7313); any other subtype value is
+stored and re-encoded raw. AFI and SAFI are stored raw too: unknown
+values are not an error. A body shorter than 4 bytes is
+`BGPKT_ERR_TRUNCATED`; a body longer than 4 bytes (an RFC 5291 ORF
+section) is `BGPKT_ERR_BAD_LENGTH` — ORF is out of scope and is
+rejected rather than silently dropped.
+
 ## NOTIFICATION and KEEPALIVE
 
 ```c
@@ -222,8 +243,8 @@ Common header, 19 bytes: 16-byte marker, all `0xFF` (else
 `BGPKT_ERR_BAD_MARKER` at the first bad byte); length, uint16
 big-endian, 19..4096, must equal the input length exactly (else
 `BGPKT_ERR_BAD_LENGTH`); type 1 OPEN, 2 UPDATE, 3 NOTIFICATION,
-4 KEEPALIVE. Type 5 (ROUTE-REFRESH) is
-`BGPKT_ERR_UNSUPPORTED`; any other type is `BGPKT_ERR_BAD_TYPE`.
+4 KEEPALIVE, 5 ROUTE-REFRESH. Any other type is
+`BGPKT_ERR_BAD_TYPE`.
 
 OPEN body: version must be 4 (`BGPKT_ERR_BAD_VERSION`); hold
 time must be 0 or >= 3 (`BGPKT_ERR_BAD_HOLD_TIME`); router id

@@ -41,8 +41,9 @@ typedef enum bgpkt_error {
     BGPKT_ERR_NOSPACE = -11,            /* allocation failure */
     BGPKT_ERR_INVALID = -12,            /* invalid argument */
     BGPKT_ERR_BAD_HOLD_TIME = -13,      /* OPEN hold time is 1 or 2 */
-    BGPKT_ERR_UNSUPPORTED = -14         /* message type not decoded in
-                                           this version (ROUTE-REFRESH) */
+    BGPKT_ERR_UNSUPPORTED = -14         /* reserved: no message type
+                                           currently returns this; kept
+                                           for API compatibility */
 } bgpkt_error;
 
 /* Decode failure detail. code is the bgpkt_error, offset is the byte
@@ -62,7 +63,8 @@ enum bgpkt_msg_kind {
     BGPKT_MSG_OPEN = 1,
     BGPKT_MSG_UPDATE = 2,
     BGPKT_MSG_NOTIFICATION = 3,
-    BGPKT_MSG_KEEPALIVE = 4
+    BGPKT_MSG_KEEPALIVE = 4,
+    BGPKT_MSG_ROUTE_REFRESH = 5
 };
 
 /* Opaque decoded or built message. Owns all of its memory. Free with

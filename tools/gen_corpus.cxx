@@ -71,6 +71,17 @@ int main() {
     v = Vec(kKeepalive, sizeof(kKeepalive));
     v[18] = 5;
     Write("route_refresh", v);
+    Write("route_refresh_v4", Vec(kRouteRefresh, sizeof(kRouteRefresh)));
+    Write("route_refresh_borr",
+          Vec(kRouteRefreshBorr, sizeof(kRouteRefreshBorr)));
+    Write("route_refresh_eorr",
+          Vec(kRouteRefreshEorr, sizeof(kRouteRefreshEorr)));
+    Write("route_refresh_subtype7",
+          Vec(kRouteRefreshSubtype7, sizeof(kRouteRefreshSubtype7)));
+    Write("route_refresh_short",
+          Vec(kRouteRefreshShort, sizeof(kRouteRefreshShort)));
+    Write("route_refresh_orf",
+          Vec(kRouteRefreshOrf, sizeof(kRouteRefreshOrf)));
     v = Vec(kOpen, sizeof(kOpen));
     v[19] = 3;
     Write("open_version3", v);
