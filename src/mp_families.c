@@ -55,6 +55,16 @@ bgpkt_error bgpkt_mpf_store(bgpkt_msg *msg, int reach, uint8_t type,
                 msg, reach,
                 &((const bgpkt_bgpls_nlri *)entries)[i]);
             break;
+        case MPF_ENTRIES_LABELED4:
+            rc = bgpkt_msg_add_mp_labeled(
+                msg, reach, 0,
+                &((const bgpkt_labeled4_nlri *)entries)[i], NULL);
+            break;
+        case MPF_ENTRIES_LABELED6:
+            rc = bgpkt_msg_add_mp_labeled(
+                msg, reach, 1, NULL,
+                &((const bgpkt_labeled6_nlri *)entries)[i]);
+            break;
         }
         if (rc != BGPKT_OK) {
             bgpkt_msg_clear_mp(msg, reach);
@@ -401,6 +411,292 @@ bgpkt_error bgpkt_update_set_mp_unreach_vpn6(bgpkt_msg *msg,
     }
     rc = bgpkt_mpf_store(msg, 0, 15, value, total, 2, 128, NULL, 0,
                    MPF_ENTRIES_VPN6, entries, count);
+    bgpkt_free(&msg->alloc, value);
+    return rc;
+}
+
+/* --- Labeled unicast (AFI 1/2, SAFI 4, RFC 8277) --- */
+
+/* Validate one labeled-unicast NLRI entry for a builder. When
+ * for_reach is set the label stack is validated and the total length
+ * must fit in the one-octet NLRI length field (24 * labels +
+ * prefix_len <= 255); for a withdraw the labels are ignored (the
+ * wire carries the 0x800000 compatibility field) and only the prefix
+ * is validated. */
+static bgpkt_error labeled_entry_validate(
+    const bgpkt_labeled4_nlri *e4, const bgpkt_labeled6_nlri *e6,
+    int is_v6, int for_reach) {
+    size_t label_count;
+    uint8_t prefix_len;
+    bgpkt_error rc;
+    if (is_v6) {
+        label_count = e6->label_count;
+        prefix_len = e6->prefix.len;
+        if (e6->labels == NULL && label_count != 0) {
+            return BGPKT_ERR_INVALID;
+        }
+        rc = bgpkt_prefix6_validate(&e6->prefix);
+    } else {
+        label_count = e4->label_count;
+        prefix_len = e4->prefix.len;
+        if (e4->labels == NULL && label_count != 0) {
+            return BGPKT_ERR_INVALID;
+        }
+        rc = bgpkt_prefix_validate(&e4->prefix);
+    }
+    if (rc != BGPKT_OK) {
+        return rc;
+    }
+    if (!for_reach) {
+        return BGPKT_OK;
+    }
+    rc = vpn_label_stack_validate(is_v6 ? e6->labels : e4->labels,
+                                  label_count);
+    if (rc != BGPKT_OK) {
+        return rc;
+    }
+    if (label_count * 24 + prefix_len > 255) {
+        return BGPKT_ERR_BAD_ATTRIBUTE;
+    }
+    return BGPKT_OK;
+}
+
+/* Wire length of one labeled NLRI entry, including its length byte. */
+static size_t labeled_entry_wire_len(size_t label_count,
+                                     uint8_t prefix_len, int withdraw) {
+    size_t labels = withdraw ? 1 : label_count;
+    return 1 + labels * 3 + (size_t)((prefix_len + 7) / 8);
+}
+
+/* Encode one labeled NLRI entry at pos; returns the next position. */
+static size_t labeled_put_entry(uint8_t *value, size_t pos,
+                                const bgpkt_labeled4_nlri *e4,
+                                const bgpkt_labeled6_nlri *e6, int is_v6,
+                                int withdraw) {
+    size_t label_count;
+    uint8_t prefix_len;
+    const uint8_t *prefix_addr;
+    size_t i;
+    size_t nbytes;
+    if (is_v6) {
+        label_count = e6->label_count;
+        prefix_len = e6->prefix.len;
+        prefix_addr = e6->prefix.addr;
+    } else {
+        label_count = e4->label_count;
+        prefix_len = e4->prefix.len;
+        prefix_addr = e4->prefix.addr;
+    }
+    if (withdraw) {
+        value[pos] = (uint8_t)(24 + prefix_len);
+        value[pos + 1] = 0x80;
+        value[pos + 2] = 0;
+        value[pos + 3] = 0;
+        pos += 4;
+    } else {
+        value[pos] = (uint8_t)(label_count * 24 + prefix_len);
+        pos++;
+        for (i = 0; i < label_count; i++) {
+            mpls_label_to_wire(
+                is_v6 ? &e6->labels[i] : &e4->labels[i], value + pos);
+            pos += 3;
+        }
+    }
+    nbytes = (size_t)((prefix_len + 7) / 8);
+    memcpy(value + pos, prefix_addr, nbytes);
+    return pos + nbytes;
+}
+
+bgpkt_error bgpkt_update_set_mp_reach_labeled4(
+    bgpkt_msg *msg, const uint8_t *next_hop,
+    const bgpkt_labeled4_nlri *entries, size_t count) {
+    size_t i;
+    size_t total;
+    uint8_t *value;
+    size_t pos;
+    bgpkt_error rc;
+    if (!bgpkt_mp_is_update(msg) || next_hop == NULL) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (entries == NULL && count != 0) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (bgpkt_mp_has_attr(msg, 14)) {
+        return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
+    }
+    if (bgpkt_mp_next_hop_is_zero(next_hop, 4)) {
+        return BGPKT_ERR_BAD_ATTRIBUTE;
+    }
+    for (i = 0; i < count; i++) {
+        rc = labeled_entry_validate(&entries[i], NULL, 0, 1);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+    }
+    total = 4 + 4 + 1;
+    for (i = 0; i < count; i++) {
+        total += labeled_entry_wire_len(entries[i].label_count,
+                                        entries[i].prefix.len, 0);
+    }
+    value = (uint8_t *)bgpkt_alloc(&msg->alloc, total);
+    if (value == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    bgpkt_wr_u16(value, 1);
+    value[2] = 4;
+    value[3] = 4;
+    memcpy(value + 4, next_hop, 4);
+    value[8] = 0;
+    pos = 9;
+    for (i = 0; i < count; i++) {
+        pos = labeled_put_entry(value, pos, &entries[i], NULL, 0, 0);
+    }
+    rc = bgpkt_mpf_store(msg, 1, 14, value, total, 1, 4, next_hop, 4,
+                   MPF_ENTRIES_LABELED4, entries, count);
+    bgpkt_free(&msg->alloc, value);
+    return rc;
+}
+
+bgpkt_error bgpkt_update_set_mp_reach_labeled6(
+    bgpkt_msg *msg, const uint8_t *next_hop,
+    const uint8_t *link_local_next_hop,
+    const bgpkt_labeled6_nlri *entries, size_t count) {
+    size_t i;
+    size_t total;
+    size_t nh_len;
+    uint8_t *value;
+    uint8_t nh[32];
+    size_t pos;
+    bgpkt_error rc;
+    if (!bgpkt_mp_is_update(msg) || next_hop == NULL) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (entries == NULL && count != 0) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (bgpkt_mp_has_attr(msg, 14)) {
+        return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
+    }
+    if (bgpkt_mp_next_hop_is_zero(next_hop, 16)) {
+        return BGPKT_ERR_BAD_ATTRIBUTE;
+    }
+    for (i = 0; i < count; i++) {
+        rc = labeled_entry_validate(NULL, &entries[i], 1, 1);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+    }
+    nh_len = link_local_next_hop != NULL ? 32 : 16;
+    total = 4 + nh_len + 1;
+    for (i = 0; i < count; i++) {
+        total += labeled_entry_wire_len(entries[i].label_count,
+                                        entries[i].prefix.len, 0);
+    }
+    value = (uint8_t *)bgpkt_alloc(&msg->alloc, total);
+    if (value == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    memcpy(nh, next_hop, 16);
+    if (link_local_next_hop != NULL) {
+        memcpy(nh + 16, link_local_next_hop, 16);
+    }
+    bgpkt_wr_u16(value, 2);
+    value[2] = 4;
+    value[3] = (uint8_t)nh_len;
+    memcpy(value + 4, nh, nh_len);
+    value[4 + nh_len] = 0;
+    pos = 4 + nh_len + 1;
+    for (i = 0; i < count; i++) {
+        pos = labeled_put_entry(value, pos, NULL, &entries[i], 1, 0);
+    }
+    rc = bgpkt_mpf_store(msg, 1, 14, value, total, 2, 4, nh, nh_len,
+                   MPF_ENTRIES_LABELED6, entries, count);
+    bgpkt_free(&msg->alloc, value);
+    return rc;
+}
+
+bgpkt_error bgpkt_update_set_mp_unreach_labeled4(
+    bgpkt_msg *msg, const bgpkt_labeled4_nlri *entries, size_t count) {
+    size_t i;
+    size_t total;
+    uint8_t *value;
+    size_t pos;
+    bgpkt_error rc;
+    if (!bgpkt_mp_is_update(msg)) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (entries == NULL && count != 0) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (bgpkt_mp_has_attr(msg, 15)) {
+        return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
+    }
+    for (i = 0; i < count; i++) {
+        rc = labeled_entry_validate(&entries[i], NULL, 0, 0);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+    }
+    total = 3;
+    for (i = 0; i < count; i++) {
+        total += labeled_entry_wire_len(entries[i].label_count,
+                                        entries[i].prefix.len, 1);
+    }
+    value = (uint8_t *)bgpkt_alloc(&msg->alloc, total);
+    if (value == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    bgpkt_wr_u16(value, 1);
+    value[2] = 4;
+    pos = 3;
+    for (i = 0; i < count; i++) {
+        pos = labeled_put_entry(value, pos, &entries[i], NULL, 0, 1);
+    }
+    rc = bgpkt_mpf_store(msg, 0, 15, value, total, 1, 4, NULL, 0,
+                   MPF_ENTRIES_LABELED4, entries, count);
+    bgpkt_free(&msg->alloc, value);
+    return rc;
+}
+
+bgpkt_error bgpkt_update_set_mp_unreach_labeled6(
+    bgpkt_msg *msg, const bgpkt_labeled6_nlri *entries, size_t count) {
+    size_t i;
+    size_t total;
+    uint8_t *value;
+    size_t pos;
+    bgpkt_error rc;
+    if (!bgpkt_mp_is_update(msg)) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (entries == NULL && count != 0) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (bgpkt_mp_has_attr(msg, 15)) {
+        return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
+    }
+    for (i = 0; i < count; i++) {
+        rc = labeled_entry_validate(NULL, &entries[i], 1, 0);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+    }
+    total = 3;
+    for (i = 0; i < count; i++) {
+        total += labeled_entry_wire_len(entries[i].label_count,
+                                        entries[i].prefix.len, 1);
+    }
+    value = (uint8_t *)bgpkt_alloc(&msg->alloc, total);
+    if (value == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    bgpkt_wr_u16(value, 2);
+    value[2] = 4;
+    pos = 3;
+    for (i = 0; i < count; i++) {
+        pos = labeled_put_entry(value, pos, NULL, &entries[i], 1, 1);
+    }
+    rc = bgpkt_mpf_store(msg, 0, 15, value, total, 2, 4, NULL, 0,
+                   MPF_ENTRIES_LABELED6, entries, count);
     bgpkt_free(&msg->alloc, value);
     return rc;
 }

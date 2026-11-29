@@ -290,6 +290,9 @@ enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi) {
     if (afi == 16388 && safi == 71) {
         return BGPKT_MP_BGP_LS;
     }
+    if ((afi == 1 || afi == 2) && safi == 4) {
+        return BGPKT_MP_LABELED;
+    }
     return BGPKT_MP_RAW;
 }
 
@@ -370,6 +373,14 @@ static void sync_mp_reach_view(bgpkt_msg *msg) {
         msg->mp_reach_bgpls_count > 0 ? msg->mp_reach_bgpls : NULL;
     view->bgpls_count = msg->mp_reach_bgpls_count;
     view->bgpls_discarded = msg->mp_reach_bgpls_discarded;
+    view->labeled4 =
+        msg->mp_reach_labeled4_count > 0 ? msg->mp_reach_labeled4
+                                        : NULL;
+    view->labeled4_count = msg->mp_reach_labeled4_count;
+    view->labeled6 =
+        msg->mp_reach_labeled6_count > 0 ? msg->mp_reach_labeled6
+                                        : NULL;
+    view->labeled6_count = msg->mp_reach_labeled6_count;
     view->raw = msg->mp_reach_raw_len > 0 ? msg->mp_reach_raw : NULL;
     view->raw_len = msg->mp_reach_raw_len;
 }
@@ -400,6 +411,14 @@ static void sync_mp_unreach_view(bgpkt_msg *msg) {
         msg->mp_unreach_bgpls_count > 0 ? msg->mp_unreach_bgpls : NULL;
     view->bgpls_count = msg->mp_unreach_bgpls_count;
     view->bgpls_discarded = msg->mp_unreach_bgpls_discarded;
+    view->labeled4 =
+        msg->mp_unreach_labeled4_count > 0 ? msg->mp_unreach_labeled4
+                                          : NULL;
+    view->labeled4_count = msg->mp_unreach_labeled4_count;
+    view->labeled6 =
+        msg->mp_unreach_labeled6_count > 0 ? msg->mp_unreach_labeled6
+                                          : NULL;
+    view->labeled6_count = msg->mp_unreach_labeled6_count;
     view->raw =
         msg->mp_unreach_raw_len > 0 ? msg->mp_unreach_raw : NULL;
     view->raw_len = msg->mp_unreach_raw_len;
@@ -570,6 +589,88 @@ bgpkt_error bgpkt_msg_add_mp_vpn(bgpkt_msg *msg, int reach, int v6,
         if (*count4 == *cap4) {
             size_t next = *cap4 == 0 ? 4 : *cap4 * 2;
             grown = (bgpkt_vpn4_nlri *)bgpkt_realloc(
+                &msg->alloc, *list4, next * sizeof(*grown));
+            if (grown == NULL) {
+                bgpkt_free(&msg->alloc, labels);
+                return BGPKT_ERR_NOSPACE;
+            }
+            *list4 = grown;
+            *cap4 = next;
+        }
+        (*list4)[*count4] = *e4;
+        (*list4)[*count4].labels = labels;
+        (*list4)[*count4].label_count = label_count;
+        (*count4)++;
+    }
+    if (reach) {
+        sync_mp_reach_view(msg);
+    } else {
+        sync_mp_unreach_view(msg);
+    }
+    return BGPKT_OK;
+}
+
+/* Deep-copy one labeled-unicast NLRI: the VPN adder minus the
+ * Route Distinguisher. A withdraw carries no labels; the caller's
+ * stack, if any, is dropped here so the view matches the wire. */
+bgpkt_error bgpkt_msg_add_mp_labeled(bgpkt_msg *msg, int reach, int v6,
+                                     const bgpkt_labeled4_nlri *e4,
+                                     const bgpkt_labeled6_nlri *e6) {
+    bgpkt_labeled4_nlri **list4;
+    size_t *count4;
+    size_t *cap4;
+    bgpkt_labeled6_nlri **list6;
+    size_t *count6;
+    size_t *cap6;
+    bgpkt_mpls_label *labels = NULL;
+    size_t label_count;
+    if (reach) {
+        list4 = &msg->mp_reach_labeled4;
+        count4 = &msg->mp_reach_labeled4_count;
+        cap4 = &msg->mp_reach_labeled4_cap;
+        list6 = &msg->mp_reach_labeled6;
+        count6 = &msg->mp_reach_labeled6_count;
+        cap6 = &msg->mp_reach_labeled6_cap;
+    } else {
+        list4 = &msg->mp_unreach_labeled4;
+        count4 = &msg->mp_unreach_labeled4_count;
+        cap4 = &msg->mp_unreach_labeled4_cap;
+        list6 = &msg->mp_unreach_labeled6;
+        count6 = &msg->mp_unreach_labeled6_count;
+        cap6 = &msg->mp_unreach_labeled6_cap;
+    }
+    label_count = reach ? (v6 ? e6->label_count : e4->label_count) : 0;
+    if (label_count > 0) {
+        labels = (bgpkt_mpls_label *)bgpkt_alloc_copy_bytes(
+            &msg->alloc,
+            (const uint8_t *)(v6 ? e6->labels : e4->labels),
+            label_count * sizeof(*labels));
+        if (labels == NULL) {
+            return BGPKT_ERR_NOSPACE;
+        }
+    }
+    if (v6) {
+        bgpkt_labeled6_nlri *grown;
+        if (*count6 == *cap6) {
+            size_t next = *cap6 == 0 ? 4 : *cap6 * 2;
+            grown = (bgpkt_labeled6_nlri *)bgpkt_realloc(
+                &msg->alloc, *list6, next * sizeof(*grown));
+            if (grown == NULL) {
+                bgpkt_free(&msg->alloc, labels);
+                return BGPKT_ERR_NOSPACE;
+            }
+            *list6 = grown;
+            *cap6 = next;
+        }
+        (*list6)[*count6] = *e6;
+        (*list6)[*count6].labels = labels;
+        (*list6)[*count6].label_count = label_count;
+        (*count6)++;
+    } else {
+        bgpkt_labeled4_nlri *grown;
+        if (*count4 == *cap4) {
+            size_t next = *cap4 == 0 ? 4 : *cap4 * 2;
+            grown = (bgpkt_labeled4_nlri *)bgpkt_realloc(
                 &msg->alloc, *list4, next * sizeof(*grown));
             if (grown == NULL) {
                 bgpkt_free(&msg->alloc, labels);
@@ -1013,6 +1114,21 @@ bgpkt_error bgpkt_msg_set_mp_raw(bgpkt_msg *msg, int reach, uint16_t afi,
 }
 
 /* Free one VPN entry list and every entry's owned label array. */
+/* Free a labeled-unicast NLRI list and every entry's label copy. */
+static void free_labeled_list(const bgpkt_allocator *alloc,
+                              bgpkt_labeled4_nlri *list4, size_t count4,
+                              bgpkt_labeled6_nlri *list6, size_t count6) {
+    size_t i;
+    for (i = 0; i < count4; i++) {
+        bgpkt_free(alloc, (void *)list4[i].labels);
+    }
+    for (i = 0; i < count6; i++) {
+        bgpkt_free(alloc, (void *)list6[i].labels);
+    }
+    bgpkt_free(alloc, list4);
+    bgpkt_free(alloc, list6);
+}
+
 static void free_vpn_list(const bgpkt_allocator *alloc,
                           bgpkt_vpn4_nlri *list4, size_t count4,
                           bgpkt_vpn6_nlri *list6, size_t count6) {
@@ -1041,6 +1157,10 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         free_bgpls_list(&msg->alloc, msg->mp_reach_bgpls,
                         msg->mp_reach_bgpls_count,
                         msg->mp_reach_bgpls_blocks);
+        free_labeled_list(&msg->alloc, msg->mp_reach_labeled4,
+                          msg->mp_reach_labeled4_count,
+                          msg->mp_reach_labeled6,
+                          msg->mp_reach_labeled6_count);
         bgpkt_free(&msg->alloc, msg->mp_reach_raw);
         bgpkt_free(&msg->alloc, msg->mp_reach_nh_heap);
         msg->mp_reach_v4 = NULL;
@@ -1070,6 +1190,12 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         msg->mp_reach_bgpls_discarded = 0;
         msg->mp_reach_bgpls_blocks = NULL;
         msg->mp_reach_bgpls_blocks_cap = 0;
+        msg->mp_reach_labeled4 = NULL;
+        msg->mp_reach_labeled4_count = 0;
+        msg->mp_reach_labeled4_cap = 0;
+        msg->mp_reach_labeled6 = NULL;
+        msg->mp_reach_labeled6_count = 0;
+        msg->mp_reach_labeled6_cap = 0;
         msg->mp_reach_raw = NULL;
         msg->mp_reach_raw_len = 0;
         msg->mp_reach_nh_heap = NULL;
@@ -1089,6 +1215,10 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         free_bgpls_list(&msg->alloc, msg->mp_unreach_bgpls,
                         msg->mp_unreach_bgpls_count,
                         msg->mp_unreach_bgpls_blocks);
+        free_labeled_list(&msg->alloc, msg->mp_unreach_labeled4,
+                          msg->mp_unreach_labeled4_count,
+                          msg->mp_unreach_labeled6,
+                          msg->mp_unreach_labeled6_count);
         bgpkt_free(&msg->alloc, msg->mp_unreach_raw);
         msg->mp_unreach_v4 = NULL;
         msg->mp_unreach_v4_count = 0;
@@ -1117,6 +1247,12 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         msg->mp_unreach_bgpls_discarded = 0;
         msg->mp_unreach_bgpls_blocks = NULL;
         msg->mp_unreach_bgpls_blocks_cap = 0;
+        msg->mp_unreach_labeled4 = NULL;
+        msg->mp_unreach_labeled4_count = 0;
+        msg->mp_unreach_labeled4_cap = 0;
+        msg->mp_unreach_labeled6 = NULL;
+        msg->mp_unreach_labeled6_count = 0;
+        msg->mp_unreach_labeled6_cap = 0;
         msg->mp_unreach_raw = NULL;
         msg->mp_unreach_raw_len = 0;
         msg->has_mp_unreach = 0;
@@ -1140,6 +1276,8 @@ int bgpkt_msg_mp_has_nlri(const bgpkt_msg *msg, int reach) {
                msg->mp_reach_flowspec_count > 0 ||
                msg->mp_reach_bgpls_count > 0 ||
                msg->mp_reach_bgpls_discarded > 0 ||
+               msg->mp_reach_labeled4_count > 0 ||
+               msg->mp_reach_labeled6_count > 0 ||
                msg->mp_reach_raw_len > 0;
     }
     return msg->mp_unreach_v4_count > 0 ||
@@ -1151,6 +1289,8 @@ int bgpkt_msg_mp_has_nlri(const bgpkt_msg *msg, int reach) {
            msg->mp_unreach_flowspec_count > 0 ||
            msg->mp_unreach_bgpls_count > 0 ||
            msg->mp_unreach_bgpls_discarded > 0 ||
+           msg->mp_unreach_labeled4_count > 0 ||
+           msg->mp_unreach_labeled6_count > 0 ||
            msg->mp_unreach_raw_len > 0;
 }
 

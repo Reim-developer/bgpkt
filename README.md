@@ -40,9 +40,9 @@ sockets, no session, no RIB, no best-path selection: a codec only.
 
 ## What it does not do
 
-MP-BGP NLRI for BGP-LS VPN (AFI 16388, SAFI 72), labeled unicast
-(SAFI 4) and RT-Constrain (AFI 1, SAFI 132) is carried as
-validated raw bytes, not parsed. ORF sections in ROUTE-REFRESH
+MP-BGP NLRI for BGP-LS VPN (AFI 16388, SAFI 72) and
+RT-Constrain (AFI 1, SAFI 132) is carried as validated raw bytes,
+not parsed. ORF sections in ROUTE-REFRESH
 (RFC 5291) are rejected, not decoded. Add-Path, sockets,
 FSM/session, RIB, RPKI, BMP and MRT are out of scope.
 
@@ -83,13 +83,13 @@ for the one-command demo: `bgpkt-dump <hex-string>`.
 
 ## Verification
 
-- 195 GoogleTest tests, green on gcc and clang.
+- 268 GoogleTest tests, green on gcc and clang.
 - Differential tests against rustbgpd-wire 0.23.0 on a shared
-  corpus: 65/65 vectors match, 23/23 strict vectors rejected by
+  corpus: 96/96 vectors match, 31/31 strict vectors rejected by
   bgpkt where the oracle is lenient, 6/6 lenient vectors accepted
   by bgpkt where the oracle rejects (see
   `tools/differential/DIVERGENCES.md`).
-- libFuzzer target plus a 65-seed corpus, replayed as an
+- libFuzzer target plus an 82-seed corpus, replayed as an
   ordinary test on every platform.
 - `bgpkt-bench` measures decode+encode round-trip throughput
   (see `bench/README.md` for the v0.4.0 baseline numbers).

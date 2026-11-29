@@ -35,6 +35,8 @@ three files:
 | `vpn_trailing_v4`, `vpn_trailing_v6` | accepts, masks host bits | `BAD_PREFIX` | trailing bits beyond the prefix length must be zero, in VPN NLRI too |
 | `evpn_type5_trailing` | accepts, masks host bits | `BAD_PREFIX` | trailing bits beyond the prefix length must be zero, in EVPN type 5 too |
 | `flowspec_trailing`, `flowspec6_trailing` | accepts, masks host bits | `BAD_PREFIX` | trailing bits beyond the prefix length must be zero, in FlowSpec prefix components too (IPv4 and IPv6) |
+| `labeled_trailing`, `labeled_trailing_v6` | accepts, masks host bits | `BAD_PREFIX` | trailing bits beyond the prefix length must be zero, in labeled NLRI too |
+| `labeled_zero_nh` | accepts, prints the all-zero next hop | `BAD_ATTRIBUTE` | MP_REACH next hop must not be all zero (same rule as NEXT_HOP, RFC 4760 section 3); the oracle has no all-zero check in its next-hop decoder at all |
 
 ## Lenient acceptances (oracle rejects, bgpkt accepts)
 
@@ -49,9 +51,10 @@ three files:
 
 VPNv4/VPNv6 (AFI 1/2, SAFI 128), EVPN (AFI 25, SAFI 70), IPv4
 FlowSpec (AFI 1, SAFI 133), IPv6 FlowSpec (AFI 2, SAFI 133,
-RFC 8956) and BGP-LS (AFI 16388, SAFI 71, RFC 9552) are parsed
-typed by both implementations now, so their vectors live in
-`vectors.txt` (30 vectors: `vpn_reach4`, `vpn_reach6`,
+RFC 8956), BGP-LS (AFI 16388, SAFI 71, RFC 9552) and labeled
+unicast (AFI 1/2, SAFI 4, RFC 8277) are parsed typed by both
+implementations now, so their vectors live in `vectors.txt`
+(44 vectors: `vpn_reach4`, `vpn_reach6`,
 `vpn_unreach4`, `vpn_unreach6_echoed`, `vpn_reach6_noll`,
 `evpn_reach`, `evpn_unreach`, `evpn_reach_mixed`,
 `flowspec_reach`, `flowspec_unreach`, `flowspec_multi`,
@@ -60,7 +63,11 @@ typed by both implementations now, so their vectors live in
 `bgpls_node`, `bgpls_link`, `bgpls_link_nodes`, `bgpls_prefix4`,
 `bgpls_prefix6`, `bgpls_unknown`, `bgpls_multi`, `bgpls_unreach`,
 `bgpls_attr`, `bgpls_nh16`, `bgpls_nh32`, `bgpls_short258`,
-`bgpls_out_of_order`). The
+`bgpls_out_of_order`, `labeled_v4`, `labeled_v4_multi`,
+`labeled_v6`, `labeled_unreach`, `labeled_unreach_echoed`,
+`labeled_unreach_v6`, `labeled_unreach_zero`, `labeled_nh16`,
+`labeled_nh32`, `labeled_no_bos`, `labeled_short`,
+`labeled_prefix33`, `labeled_truncated`, `labeled_nh8`). The
 canonical dump prints VPN label stacks as `label:tc:s` joined by
 `+` (`-` for an empty stack), the RD as 16 hex digits, EVPN routes
 per type (`1:ead`, `2:macip`, `3:imet`, `4:es`, `5:ipprefix`,
@@ -74,7 +81,12 @@ prints as `type:protocol:id:[descriptors]`, a descriptor as
 `type:hex(value)`, a node container (256/257) as
 `type:[sub-tlv,...]`, and an unknown NLRI type as `type:raw:hex`;
 the BGP-LS Attribute (type 29) prints as raw bytes on both sides
-(`29:raw:80:hex`), because the oracle stores it unparsed.
+(`29:raw:80:hex`), because the oracle stores it unparsed. A
+labeled entry prints like a VPN entry minus the RD: label stacks
+as `label:tc:s` joined by `+` (`-` for an empty stack, which is
+what a withdraw reports), then the prefix. A withdraw whose wire
+echoes the announced stack still prints `-`, because the labels
+are discarded on decode.
 
 Two deliberate gaps remain in the dump:
 
@@ -84,19 +96,21 @@ Two deliberate gaps remain in the dump:
   pinned by unit tests instead (`Evpn.ReachDecodes` asserts
   `evpn_discarded == 1` for `evpn_reach`, which carries an unknown
   type 9 route).
-- BGP-LS VPN (AFI 16388, SAFI 72), labeled unicast (AFI 1/2,
-  SAFI 4) and RT-Constrain (AFI 1, SAFI 132) are parsed typed by
-  the oracle but carried raw by bgpkt. A valid vector would
-  decode on both sides but print different dumps, so no such
-  vector can live in any of the three files. The raw-carriage
-  rule itself is witnessed by `mp_reach_raw_bgpls_evpn` in
-  `vectors_lenient.txt`. (IPv6 FlowSpec and BGP-LS SAFI 71 left
-  this list in v0.5.0: both are typed now, with
-  `flowspec6_trailing` and `bgpls_trailing` in
-  `vectors_strict.txt` witnessing the same trailing-bits
-  divergence as `flowspec_trailing`. Two further BGP-LS
-  strict vectors witness decoder strictness the oracle does not
-  share: `bgpls_prefix33` and `bgpls_prefix_nonminimal`
+- BGP-LS VPN (AFI 16388, SAFI 72) and RT-Constrain (AFI 1,
+  SAFI 132) are parsed typed by the oracle but carried raw by
+  bgpkt. A valid vector would decode on both sides but print
+  different dumps, so no such vector can live in any of the
+  three files. The raw-carriage rule itself is witnessed by
+  `mp_reach_raw_bgpls_evpn` in `vectors_lenient.txt`. (IPv6
+  FlowSpec, BGP-LS SAFI 71 and labeled unicast SAFI 4 left this
+  list in v0.5.0: all three are typed now, with
+  `flowspec6_trailing`, `bgpls_trailing`, `labeled_trailing` and
+  `labeled_trailing_v6` in `vectors_strict.txt` witnessing the
+  same trailing-bits divergence as `flowspec_trailing`, and
+  `labeled_zero_nh` witnessing the all-zero next-hop divergence.
+  Two further BGP-LS strict vectors witness decoder strictness
+  the oracle does not share: `bgpls_prefix33` and
+  `bgpls_prefix_nonminimal`
   (a 265 prefix over 32 bits in an IPv4 NLRI, and a non-minimal
   prefix length), and `bgpls_subtlv_truncated` (a truncated
   sub-TLV inside a node container, which the oracle never looks

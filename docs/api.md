@@ -307,6 +307,9 @@ Exactly one NLRI view is populated, by AFI/SAFI:
 - IPv6 unicast (AFI 2, SAFI 1): `v6` / `v6_count`.
 - VPNv4 (AFI 1, SAFI 128): `vpn4` / `vpn4_count` (see below).
 - VPNv6 (AFI 2, SAFI 128): `vpn6` / `vpn6_count`.
+- Labeled unicast IPv4 (AFI 1, SAFI 4): `labeled4` / `labeled4_count`
+  (see below).
+- Labeled unicast IPv6 (AFI 2, SAFI 4): `labeled6` / `labeled6_count`.
 - EVPN (AFI 25, SAFI 70): `evpn` / `evpn_count`.
 - IPv4 FlowSpec (AFI 1, SAFI 133): `flowspec` / `flowspec_count`.
 - IPv6 FlowSpec (AFI 2, SAFI 133): `flowspec` / `flowspec_count`
@@ -327,12 +330,14 @@ separately as `link_local_next_hop`. An all-zero next hop is
 rejected, like 0.0.0.0 for NEXT_HOP. The reserved byte after the
 next hop is ignored on receipt and written as 0 by the builders.
 FlowSpec takes a zero-length next hop (it carries none).
-BGP-LS takes a 4, 16 or 32-byte next hop.
+BGP-LS takes a 4, 16 or 32-byte next hop. Labeled unicast takes a
+4, 16 or 32-byte next hop, like IPv4 unicast (the oracle reuses
+the unicast next-hop decoder for it).
 
 The typed setters take IPv4 or IPv6 prefixes; the raw setters take
 verbatim NLRI bytes for any other AFI/SAFI and reject (1, 1),
-(2, 1), (1, 128), (2, 128), (25, 70), (1, 133), (2, 133) and
-(16388, 71) — use the typed setters for those. The raw setters accept a next hop up to the
+(2, 1), (1, 4), (2, 4), (1, 128), (2, 128), (25, 70), (1, 133),
+(2, 133) and (16388, 71) — use the typed setters for those. The raw setters accept a next hop up to the
 255-byte wire cap (the view stores up to 48 bytes inline and
 heap-allocates past that). An empty prefix list is legal: an
 empty MP_REACH is the End-of-RIB marker, an empty MP_UNREACH
@@ -520,6 +525,44 @@ still an error. The EVPN next hop is 4 or 16 bytes.
 Announcement flag profiles for type 6 (RFC 9251 section 9.7)
 are NOT validated: only the structural shape is checked. The
 `flags` byte is carried verbatim, including reserved bits.
+
+### Labeled unicast (AFI 1/2, SAFI 4, RFC 8277)
+
+```c
+typedef struct {
+    bgpkt_mpls_label *labels; /* owned, one per stack entry */
+    size_t label_count;
+    bgpkt_prefix4 prefix;
+} bgpkt_labeled4_nlri;
+
+typedef struct {
+    bgpkt_mpls_label *labels; /* owned, one per stack entry */
+    size_t label_count;
+    bgpkt_prefix6 prefix;
+} bgpkt_labeled6_nlri;
+```
+
+A labeled NLRI is the VPN layout minus the Route Distinguisher:
+a length byte, a bottom-of-stack-terminated MPLS label stack
+(3 bytes per label), then the prefix. The length byte counts
+label bits plus prefix bits, so a one-label IPv4 /24 is 48.
+Labels carry a 20-bit value, a 3-bit traffic class and the
+bottom-of-stack bit; the stack must be non-empty on announce and
+the S bit must sit exactly on the last entry. Trailing prefix
+bits are rejected, and a prefix length over 32 (IPv4) or 128
+(IPv6) is rejected.
+
+A withdraw carries no labels: the wire has the RFC 8277 section
+2.4 compatibility field (`0x800000`) in the label position, and
+the view reports `label_count` 0. Some speakers instead echo the
+announced stack (GoBGP writes `0x000000`); the decoder accepts
+either form and discards the labels, because the withdraw
+identity is the prefix only. A decoded withdraw re-encodes
+verbatim, so an echoed stack survives a round-trip; a withdraw
+built with the setters always uses the compatibility field.
+
+Add-Path is not supported: a path identifier is never read or
+written, the same boundary as VPN.
 
 ### FlowSpec (AFI 1, SAFI 133, RFC 8955; AFI 2, SAFI 133, RFC 8956)
 

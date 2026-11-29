@@ -159,6 +159,46 @@ fn dump_vpn_entries(
     (format!("[{}]", v4.join(",")), format!("[{}]", v6.join(",")))
 }
 
+fn dump_labeled_entries(
+    entries: &[rustbgpd_wire::labeled::LabeledNlriEntry],
+) -> (String, String) {
+    let mut v4: Vec<String> = Vec::new();
+    let mut v6: Vec<String> = Vec::new();
+    for e in entries {
+        let labels: Vec<String> = e
+            .nlri
+            .labels
+            .iter()
+            .map(|l| {
+                format!(
+                    "{}:{}:{}",
+                    l.label,
+                    l.traffic_class,
+                    if l.bottom_of_stack { 1 } else { 0 }
+                )
+            })
+            .collect();
+        let labels = if labels.is_empty() {
+            "-".to_string()
+        } else {
+            labels.join("+")
+        };
+        match &e.nlri.prefix {
+            rustbgpd_wire::Prefix::V4(p) => {
+                v4.push(format!("{labels} {}/{}", p.addr, p.len));
+            }
+            rustbgpd_wire::Prefix::V6(p) => {
+                v6.push(format!(
+                    "{labels} {}/{}",
+                    hex16(&p.addr.octets()),
+                    p.len
+                ));
+            }
+        }
+    }
+    (format!("[{}]", v4.join(",")), format!("[{}]", v6.join(",")))
+}
+
 fn dump_evpn(routes: &[rustbgpd_wire::evpn::EvpnRoute]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for r in routes {
@@ -453,11 +493,13 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
             PathAttribute::MpReachNlri(mp) => {
                 let (v4, v6) = dump_mp_prefixes(&mp.announced);
                 let (vpn4, vpn6) = dump_vpn_entries(&mp.vpn_announced);
+                let (labeled4, labeled6) =
+                    dump_labeled_entries(&mp.labeled_announced);
                 let evpn = dump_evpn(&mp.evpn_announced);
                 let flowspec = dump_flowspec(&mp.flowspec_announced);
                 let bgpls = dump_bgpls(&mp.bgpls_announced);
                 parts.push(format!(
-                    "14:mp_reach=afi={} safi={} nh={} ll={} v4={} v6={} vpn4={} vpn6={} evpn={} flowspec={} bgpls={} raw=-",
+                    "14:mp_reach=afi={} safi={} nh={} ll={} v4={} v6={} vpn4={} vpn6={} labeled4={} labeled6={} evpn={} flowspec={} bgpls={} raw=-",
                     mp.afi as u16,
                     mp.safi as u8,
                     fmt_ip(&mp.next_hop),
@@ -466,6 +508,8 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
                     v6,
                     vpn4,
                     vpn6,
+                    labeled4,
+                    labeled6,
                     evpn,
                     flowspec,
                     bgpls
@@ -474,17 +518,21 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
             PathAttribute::MpUnreachNlri(mp) => {
                 let (v4, v6) = dump_mp_prefixes(&mp.withdrawn);
                 let (vpn4, vpn6) = dump_vpn_entries(&mp.vpn_withdrawn);
+                let (labeled4, labeled6) =
+                    dump_labeled_entries(&mp.labeled_withdrawn);
                 let evpn = dump_evpn(&mp.evpn_withdrawn);
                 let flowspec = dump_flowspec(&mp.flowspec_withdrawn);
                 let bgpls = dump_bgpls(&mp.bgpls_withdrawn);
                 parts.push(format!(
-                    "15:mp_unreach=afi={} safi={} v4={} v6={} vpn4={} vpn6={} evpn={} flowspec={} bgpls={} raw=-",
+                    "15:mp_unreach=afi={} safi={} v4={} v6={} vpn4={} vpn6={} labeled4={} labeled6={} evpn={} flowspec={} bgpls={} raw=-",
                     mp.afi as u16,
                     mp.safi as u8,
                     v4,
                     v6,
                     vpn4,
                     vpn6,
+                    labeled4,
+                    labeled6,
                     evpn,
                     flowspec,
                     bgpls

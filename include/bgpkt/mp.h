@@ -66,6 +66,41 @@ bgpkt_error bgpkt_update_set_mp_reach_vpn6(
     const uint8_t *link_local_next_hop,
     const bgpkt_vpn6_nlri *entries, size_t count);
 
+/* Set MP_REACH_NLRI for labeled unicast IPv4 (AFI 1, SAFI 4,
+ * RFC 8277): the next hop is a 4-byte IPv4 address. Each entry
+ * carries an MPLS label stack (non-empty, bottom-of-stack exactly
+ * on the last entry) and an IPv4 prefix — the VPN layout minus the
+ * Route Distinguisher. An empty entry list is the End-of-RIB
+ * marker. Same duplicate error as bgpkt_update_set_mp_reach; an
+ * all-zero next hop or an invalid entry fails with
+ * BGPKT_ERR_BAD_ATTRIBUTE. */
+bgpkt_error bgpkt_update_set_mp_reach_labeled4(
+    bgpkt_msg *msg, const uint8_t *next_hop,
+    const bgpkt_labeled4_nlri *entries, size_t count);
+
+/* Set MP_REACH_NLRI for labeled unicast IPv6 (AFI 2, SAFI 4,
+ * RFC 8277): the next hop is a 16-byte IPv6 address;
+ * link_local_next_hop is NULL for a 16-byte next hop or 16 bytes
+ * for the 32-byte form (global + link-local). Same errors as
+ * bgpkt_update_set_mp_reach_labeled4. */
+bgpkt_error bgpkt_update_set_mp_reach_labeled6(
+    bgpkt_msg *msg, const uint8_t *next_hop,
+    const uint8_t *link_local_next_hop,
+    const bgpkt_labeled6_nlri *entries, size_t count);
+
+/* Set MP_UNREACH_NLRI for labeled unicast IPv4 (AFI 1, SAFI 4):
+ * the wire carries the RFC 8277 section 2.4 compatibility field
+ * (0x800000) in the label position; each entry's labels are
+ * ignored and only its prefix is validated. Same duplicate error
+ * as bgpkt_update_set_mp_unreach. */
+bgpkt_error bgpkt_update_set_mp_unreach_labeled4(
+    bgpkt_msg *msg, const bgpkt_labeled4_nlri *entries, size_t count);
+
+/* Set MP_UNREACH_NLRI for labeled unicast IPv6 (AFI 2, SAFI 4).
+ * Same errors as bgpkt_update_set_mp_unreach_labeled4. */
+bgpkt_error bgpkt_update_set_mp_unreach_labeled6(
+    bgpkt_msg *msg, const bgpkt_labeled6_nlri *entries, size_t count);
+
 /* Set MP_REACH_NLRI for EVPN (AFI 25, SAFI 70, RFC 7432): the next
  * hop is a 4-byte IPv4 or 16-byte IPv6 address, given by next_hop
  * and next_hop_len. Each route is one of types 1-6 with its typed

@@ -163,6 +163,12 @@ struct bgpkt_msg {
     size_t mp_reach_bgpls_discarded;
     uint8_t **mp_reach_bgpls_blocks;
     size_t mp_reach_bgpls_blocks_cap;
+    bgpkt_labeled4_nlri *mp_reach_labeled4;
+    size_t mp_reach_labeled4_count;
+    size_t mp_reach_labeled4_cap;
+    bgpkt_labeled6_nlri *mp_reach_labeled6;
+    size_t mp_reach_labeled6_count;
+    size_t mp_reach_labeled6_cap;
     uint8_t *mp_reach_raw;
     size_t mp_reach_raw_len;
     bgpkt_mp_reach mp_reach_view;
@@ -198,6 +204,12 @@ struct bgpkt_msg {
     size_t mp_unreach_bgpls_cap;
     size_t mp_unreach_bgpls_discarded;
     uint8_t **mp_unreach_bgpls_blocks;
+    bgpkt_labeled4_nlri *mp_unreach_labeled4;
+    size_t mp_unreach_labeled4_count;
+    size_t mp_unreach_labeled4_cap;
+    bgpkt_labeled6_nlri *mp_unreach_labeled6;
+    size_t mp_unreach_labeled6_count;
+    size_t mp_unreach_labeled6_cap;
     size_t mp_unreach_bgpls_blocks_cap;
     uint8_t *mp_unreach_raw;
     size_t mp_unreach_raw_len;
@@ -222,6 +234,7 @@ enum bgpkt_mp_family {
     BGPKT_MP_EVPN,     /* (25, 70) */
     BGPKT_MP_FLOWSPEC, /* (1, 133), (2, 133) */
     BGPKT_MP_BGP_LS,   /* (16388, 71) */
+    BGPKT_MP_LABELED,  /* (1, 4), (2, 4) */
     BGPKT_MP_RAW       /* anything else */
 };
 enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi);
@@ -273,6 +286,12 @@ bgpkt_error bgpkt_msg_add_mp_prefix(bgpkt_msg *msg, int reach, int v6,
 bgpkt_error bgpkt_msg_add_mp_vpn(bgpkt_msg *msg, int reach, int v6,
                                  const bgpkt_vpn4_nlri *e4,
                                  const bgpkt_vpn6_nlri *e6);
+
+/* Deep-copy one labeled-unicast NLRI (labels copied; a withdraw
+ * carries no labels, like VPN). */
+bgpkt_error bgpkt_msg_add_mp_labeled(bgpkt_msg *msg, int reach, int v6,
+                                     const bgpkt_labeled4_nlri *e4,
+                                     const bgpkt_labeled6_nlri *e6);
 /* Append one EVPN route (by value: routes are self-contained). */
 bgpkt_error bgpkt_msg_add_mp_evpn(bgpkt_msg *msg, int reach,
                                   const bgpkt_evpn_route *route);
@@ -320,7 +339,9 @@ enum mpf_entries {
     MPF_ENTRIES_VPN6,
     MPF_ENTRIES_EVPN,
     MPF_ENTRIES_FLOWSPEC,
-    MPF_ENTRIES_BGP_LS
+    MPF_ENTRIES_BGP_LS,
+    MPF_ENTRIES_LABELED4,
+    MPF_ENTRIES_LABELED6
 };
 
 /* Store one MP attribute for the typed families (mp_families.c):

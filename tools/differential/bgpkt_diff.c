@@ -149,6 +149,61 @@ static void dump_vpn6(FILE *out, const bgpkt_vpn6_nlri *entries,
     fprintf(out, "]");
 }
 
+static void dump_labeled4(FILE *out, const bgpkt_labeled4_nlri *entries,
+                          size_t count) {
+    size_t i;
+    size_t j;
+    fprintf(out, " labeled4=[");
+    for (i = 0; i < count; i++) {
+        if (i > 0) {
+            fprintf(out, ",");
+        }
+        if (entries[i].label_count == 0) {
+            fprintf(out, "-");
+        } else {
+            for (j = 0; j < entries[i].label_count; j++) {
+                const bgpkt_mpls_label *l = &entries[i].labels[j];
+                if (j > 0) {
+                    fprintf(out, "+");
+                }
+                fprintf(out, "%u:%u:%u", l->label, l->traffic_class,
+                        l->bottom_of_stack ? 1 : 0);
+            }
+        }
+        fprintf(out, " %u.%u.%u.%u/%u", entries[i].prefix.addr[0],
+                entries[i].prefix.addr[1], entries[i].prefix.addr[2],
+                entries[i].prefix.addr[3], entries[i].prefix.len);
+    }
+    fprintf(out, "]");
+}
+
+static void dump_labeled6(FILE *out, const bgpkt_labeled6_nlri *entries,
+                          size_t count) {
+    size_t i;
+    size_t j;
+    fprintf(out, " labeled6=[");
+    for (i = 0; i < count; i++) {
+        if (i > 0) {
+            fprintf(out, ",");
+        }
+        if (entries[i].label_count == 0) {
+            fprintf(out, "-");
+        } else {
+            for (j = 0; j < entries[i].label_count; j++) {
+                const bgpkt_mpls_label *l = &entries[i].labels[j];
+                if (j > 0) {
+                    fprintf(out, "+");
+                }
+                fprintf(out, "%u:%u:%u", l->label, l->traffic_class,
+                        l->bottom_of_stack ? 1 : 0);
+            }
+        }
+        fprintf(out, " ");
+        dump_prefix6(out, &entries[i].prefix);
+    }
+    fprintf(out, "]");
+}
+
 static void dump_evpn(FILE *out, const bgpkt_evpn_route *routes,
                       size_t count) {
     size_t i;
@@ -450,6 +505,8 @@ static void dump_mp_reach(FILE *out, const bgpkt_msg *msg) {
     fprintf(out, "]");
     dump_vpn4(out, reach->vpn4, reach->vpn4_count);
     dump_vpn6(out, reach->vpn6, reach->vpn6_count);
+    dump_labeled4(out, reach->labeled4, reach->labeled4_count);
+    dump_labeled6(out, reach->labeled6, reach->labeled6_count);
     dump_evpn(out, reach->evpn, reach->evpn_count);
     dump_flowspec(out, reach->flowspec, reach->flowspec_count);
     dump_bgpls(out, reach->bgpls, reach->bgpls_count);
@@ -488,6 +545,8 @@ static void dump_mp_unreach(FILE *out, const bgpkt_msg *msg) {
     fprintf(out, "]");
     dump_vpn4(out, unreach->vpn4, unreach->vpn4_count);
     dump_vpn6(out, unreach->vpn6, unreach->vpn6_count);
+    dump_labeled4(out, unreach->labeled4, unreach->labeled4_count);
+    dump_labeled6(out, unreach->labeled6, unreach->labeled6_count);
     dump_evpn(out, unreach->evpn, unreach->evpn_count);
     dump_flowspec(out, unreach->flowspec, unreach->flowspec_count);
     dump_bgpls(out, unreach->bgpls, unreach->bgpls_count);

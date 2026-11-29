@@ -147,6 +147,22 @@ int main() {
     Write("update_mp_reach_bgpls_trailing",
           Vec(kUpdateMpReachBgplsTrailing,
               sizeof(kUpdateMpReachBgplsTrailing)));
+    Write("update_mp_reach_labeled4",
+          Vec(kUpdateMpReachLabeled4, sizeof(kUpdateMpReachLabeled4)));
+    Write("update_mp_reach_labeled6",
+          Vec(kUpdateMpReachLabeled6, sizeof(kUpdateMpReachLabeled6)));
+    Write("update_mp_unreach_labeled4",
+          Vec(kUpdateMpUnreachLabeled4,
+              sizeof(kUpdateMpUnreachLabeled4)));
+    Write("update_mp_reach_labeled4_multi",
+          Vec(kUpdateMpReachLabeled4Multi,
+              sizeof(kUpdateMpReachLabeled4Multi)));
+    Write("update_mp_unreach_labeled4_echoed",
+          Vec(kUpdateMpUnreachLabeled4Echoed,
+              sizeof(kUpdateMpUnreachLabeled4Echoed)));
+    Write("update_mp_reach_labeled4_trailing",
+          Vec(kUpdateMpReachLabeled4Trailing,
+              sizeof(kUpdateMpReachLabeled4Trailing)));
     Write("update_mp_reach_v6_empty",
           Vec(kUpdateMpReachV6Empty, sizeof(kUpdateMpReachV6Empty)));
     v = Vec(kOpen, sizeof(kOpen));

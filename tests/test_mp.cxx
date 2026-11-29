@@ -267,7 +267,7 @@ TEST(Mp, ReachRawCarried) {
     const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
     ASSERT_NE(reach, nullptr);
     EXPECT_EQ(reach->afi, 1);
-    EXPECT_EQ(reach->safi, 4);
+    EXPECT_EQ(reach->safi, 2);
     EXPECT_EQ(reach->next_hop_len, 4u);
     EXPECT_EQ(reach->next_hop[0], 0x0A);
     EXPECT_EQ(reach->next_hop[1], 0x00);
@@ -683,12 +683,12 @@ TEST(Mp, SetReachRaw) {
     ASSERT_NE(msg, nullptr);
     uint8_t nh[4] = {0x0A, 0x00, 0x00, 0x01};
     uint8_t nlri[3] = {0x01, 0x02, 0x03};
-    ASSERT_EQ(bgpkt_update_set_mp_reach_raw(msg, 1, 4, nh, 4, nlri, 3),
+    ASSERT_EQ(bgpkt_update_set_mp_reach_raw(msg, 1, 2, nh, 4, nlri, 3),
               BGPKT_OK);
     const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
     ASSERT_NE(reach, nullptr);
     EXPECT_EQ(reach->afi, 1);
-    EXPECT_EQ(reach->safi, 4);
+    EXPECT_EQ(reach->safi, 2);
     EXPECT_EQ(reach->raw_len, 3u);
     EXPECT_EQ(Encode(msg),
               std::vector<uint8_t>(kUpdateMpReachRaw,
@@ -720,12 +720,12 @@ TEST(Mp, SetUnreachRaw) {
     ASSERT_EQ(bgpkt_msg_new_update(nullptr, &msg), BGPKT_OK);
     ASSERT_NE(msg, nullptr);
     uint8_t nlri[3] = {0xAA, 0xBB, 0xCC};
-    ASSERT_EQ(bgpkt_update_set_mp_unreach_raw(msg, 1, 4, nlri, 3),
+    ASSERT_EQ(bgpkt_update_set_mp_unreach_raw(msg, 1, 2, nlri, 3),
               BGPKT_OK);
     const bgpkt_mp_unreach *unreach = bgpkt_update_mp_unreach(msg);
     ASSERT_NE(unreach, nullptr);
     EXPECT_EQ(unreach->afi, 1);
-    EXPECT_EQ(unreach->safi, 4);
+    EXPECT_EQ(unreach->safi, 2);
     ASSERT_NE(unreach->raw, nullptr);
     EXPECT_EQ(unreach->raw_len, 3u);
     EXPECT_EQ(unreach->raw[0], 0xAA);
@@ -788,7 +788,7 @@ TEST(Mp, SetBadInputs) {
               BGPKT_ERR_INVALID);
     /* A 256-byte next hop exceeds the one-octet NH-Len field. */
     uint8_t big_nh[256] = {0};
-    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 1, 4, big_nh, 256,
+    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 1, 2, big_nh, 256,
                                             (const uint8_t *)"x", 1),
               BGPKT_ERR_INVALID);
     /* A failed setter leaves the message unchanged. */

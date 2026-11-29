@@ -86,6 +86,7 @@ if(BGPKT_BUILD_TESTS)
         tests/test_mp.cxx
         tests/test_mp_families.cxx
         tests/test_bgpls.cxx
+        tests/test_labeled.cxx
         tests/test_hardening.cxx
     )
     target_link_libraries(bgpkt_tests PRIVATE bgpkt GTest::gtest_main)

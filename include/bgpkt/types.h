@@ -130,6 +130,25 @@ typedef struct bgpkt_vpn6_nlri {
     bgpkt_prefix6 prefix;
 } bgpkt_vpn6_nlri;
 
+/* One labeled-unicast NLRI (AFI 1, SAFI 4, RFC 8277): an MPLS
+ * label stack (BOS-terminated; empty for a withdraw, where the wire
+ * carries the 0x800000 compatibility field instead) and an IPv4
+ * prefix. The VPN layout minus the Route Distinguisher. labels is
+ * borrowed from the message; it is NULL when label_count is 0. */
+typedef struct bgpkt_labeled4_nlri {
+    const bgpkt_mpls_label *labels;
+    size_t label_count;
+    bgpkt_prefix prefix;
+} bgpkt_labeled4_nlri;
+
+/* One labeled-unicast NLRI (AFI 2, SAFI 4, RFC 8277). Same shape as
+ * bgpkt_labeled4_nlri with an IPv6 prefix. */
+typedef struct bgpkt_labeled6_nlri {
+    const bgpkt_mpls_label *labels;
+    size_t label_count;
+    bgpkt_prefix6 prefix;
+} bgpkt_labeled6_nlri;
+
 /* One EVPN Ethernet Auto-Discovery route, type 1 (RFC 7432
  * section 7.1). ethernet_tag == 0xFFFFFFFF is the per-ES route
  * (MAX_ET); any other tag is per-EVI. esi is never all-zero. */
@@ -384,6 +403,8 @@ typedef struct bgpkt_attr {
  * flowspec/flowspec_count when afi is 1 and safi is 133
  * (RFC 8955) or afi is 2 and safi is 133 (RFC 8956),
  * bgpls/bgpls_count when afi is 16388 and safi is 71 (RFC 9552),
+ * labeled4/labeled4_count when afi is 1 and safi is 4 (RFC 8277),
+ * labeled6/labeled6_count when afi is 2 and safi is 4,
  * raw/raw_len for any validated bytes, never dropped). For VPN the stored next hop is
  * 12, 24 or 48 bytes (RD + address, RD + address + RD + link-local);
  * next_hop points past the RD at the address (4 or 16 bytes) and
@@ -417,6 +438,10 @@ typedef struct bgpkt_mp_reach {
     const bgpkt_bgpls_nlri *bgpls;
     size_t bgpls_count;
     size_t bgpls_discarded;
+    const bgpkt_labeled4_nlri *labeled4;
+    size_t labeled4_count;
+    const bgpkt_labeled6_nlri *labeled6;
+    size_t labeled6_count;
     const uint8_t *raw;
     size_t raw_len;
 } bgpkt_mp_reach;
@@ -442,6 +467,10 @@ typedef struct bgpkt_mp_unreach {
     const bgpkt_bgpls_nlri *bgpls;
     size_t bgpls_count;
     size_t bgpls_discarded;
+    const bgpkt_labeled4_nlri *labeled4;
+    size_t labeled4_count;
+    const bgpkt_labeled6_nlri *labeled6;
+    size_t labeled6_count;
     const uint8_t *raw;
     size_t raw_len;
 } bgpkt_mp_unreach;
