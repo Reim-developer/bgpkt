@@ -1176,6 +1176,81 @@ static bgpkt_error flowspec_parse_nlri(bgpkt_msg *msg, int reach,
     return BGPKT_OK;
 }
 
+/* Parse the NLRI list of one MP_REACH (reach != 0) or MP_UNREACH
+ * (reach == 0) value for the unicast and VPN families, from pos
+ * to vlen. EVPN and FlowSpec have their own parsers. A withdraw
+ * carries no label stack (the wire holds the 0x800000
+ * compatibility field instead), so its entries get NULL labels. */
+static bgpkt_error decode_mp_nlri(bgpkt_msg *msg, int reach,
+                                  const uint8_t *v, size_t pos,
+                                  size_t vlen,
+                                  enum bgpkt_mp_family family,
+                                  uint16_t afi, size_t value_off,
+                                  bgpkt_decode_error *err) {
+    bgpkt_error rc;
+    while (pos < vlen) {
+        if (family == BGPKT_MP_UNICAST) {
+            if (afi == 1) {
+                bgpkt_prefix prefix;
+                rc = parse_prefix(v, &pos, vlen, &prefix, value_off,
+                                  err);
+                if (rc != BGPKT_OK) {
+                    return rc;
+                }
+                rc = bgpkt_msg_add_mp_prefix(msg, reach, 0, &prefix,
+                                             NULL);
+            } else {
+                bgpkt_prefix6 prefix6;
+                rc = parse_prefix6(v, &pos, vlen, &prefix6, value_off,
+                                   err);
+                if (rc != BGPKT_OK) {
+                    return rc;
+                }
+                rc = bgpkt_msg_add_mp_prefix(msg, reach, 1, NULL,
+                                             &prefix6);
+            }
+        } else {
+            struct vpn_scratch scratch;
+            bgpkt_error vrc;
+            memset(&scratch, 0, sizeof(scratch));
+            vrc = vpn_parse_nlri(v, &pos, vlen, afi == 2, !reach,
+                                 &scratch, value_off, err);
+            if (vrc != BGPKT_OK) {
+                return vrc;
+            }
+            if (afi == 1) {
+                bgpkt_vpn4_nlri entry;
+                entry.labels =
+                    reach && scratch.label_count > 0
+                        ? scratch.labels
+                        : NULL;
+                entry.label_count =
+                    reach ? scratch.label_count : 0;
+                entry.rd = scratch.rd;
+                memcpy(entry.prefix.addr, scratch.prefix_addr, 4);
+                entry.prefix.len = scratch.prefix_len;
+                rc = bgpkt_msg_add_mp_vpn(msg, reach, 0, &entry, NULL);
+            } else {
+                bgpkt_vpn6_nlri entry;
+                entry.labels =
+                    reach && scratch.label_count > 0
+                        ? scratch.labels
+                        : NULL;
+                entry.label_count =
+                    reach ? scratch.label_count : 0;
+                entry.rd = scratch.rd;
+                memcpy(entry.prefix.addr, scratch.prefix_addr, 16);
+                entry.prefix.len = scratch.prefix_len;
+                rc = bgpkt_msg_add_mp_vpn(msg, reach, 1, NULL, &entry);
+            }
+        }
+        if (rc != BGPKT_OK) {
+            return fail(err, rc, value_off, "out of memory");
+        }
+    }
+    return BGPKT_OK;
+}
+
 /* Validate one MP_REACH_NLRI value (RFC 4760 section 3) and record
  * the typed view in the message. value_off is the offset of the
  * value bytes in the input. */
@@ -1186,7 +1261,6 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
     uint8_t safi;
     size_t nh_len;
     size_t nlri_start;
-    size_t pos;
     bgpkt_error rc;
     enum bgpkt_mp_family family;
     if (vlen < 4) {
@@ -1302,62 +1376,8 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
         return flowspec_parse_nlri(msg, 1, v, nlri_start, vlen,
                                    value_off, err);
     }
-    pos = nlri_start;
-    while (pos < vlen) {
-        if (family == BGPKT_MP_UNICAST) {
-            if (afi == 1) {
-                bgpkt_prefix prefix;
-                rc = parse_prefix(v, &pos, vlen, &prefix, value_off,
-                                  err);
-                if (rc != BGPKT_OK) {
-                    return rc;
-                }
-                rc = bgpkt_msg_add_mp_prefix(msg, 1, 0, &prefix, NULL);
-            } else {
-                bgpkt_prefix6 prefix6;
-                rc = parse_prefix6(v, &pos, vlen, &prefix6, value_off,
-                                   err);
-                if (rc != BGPKT_OK) {
-                    return rc;
-                }
-                rc = bgpkt_msg_add_mp_prefix(msg, 1, 1, NULL, &prefix6);
-            }
-        } else {
-            struct vpn_scratch scratch;
-            bgpkt_error vrc;
-            memset(&scratch, 0, sizeof(scratch));
-            vrc = vpn_parse_nlri(v, &pos, vlen, afi == 2, 0, &scratch,
-                                 value_off, err);
-            if (vrc != BGPKT_OK) {
-                return vrc;
-            }
-            if (afi == 1) {
-                bgpkt_vpn4_nlri entry;
-                entry.labels = scratch.label_count > 0
-                                   ? scratch.labels
-                                   : NULL;
-                entry.label_count = scratch.label_count;
-                entry.rd = scratch.rd;
-                memcpy(entry.prefix.addr, scratch.prefix_addr, 4);
-                entry.prefix.len = scratch.prefix_len;
-                rc = bgpkt_msg_add_mp_vpn(msg, 1, 0, &entry, NULL);
-            } else {
-                bgpkt_vpn6_nlri entry;
-                entry.labels = scratch.label_count > 0
-                                   ? scratch.labels
-                                   : NULL;
-                entry.label_count = scratch.label_count;
-                entry.rd = scratch.rd;
-                memcpy(entry.prefix.addr, scratch.prefix_addr, 16);
-                entry.prefix.len = scratch.prefix_len;
-                rc = bgpkt_msg_add_mp_vpn(msg, 1, 1, NULL, &entry);
-            }
-        }
-        if (rc != BGPKT_OK) {
-            return fail(err, rc, value_off, "out of memory");
-        }
-    }
-    return BGPKT_OK;
+    return decode_mp_nlri(msg, 1, v, nlri_start, vlen, family, afi,
+                          value_off, err);
 }
 
 /* Validate one MP_UNREACH_NLRI value (RFC 4760 section 4) and
@@ -1367,7 +1387,6 @@ static bgpkt_error decode_mp_unreach(bgpkt_msg *msg, const uint8_t *v,
                                      bgpkt_decode_error *err) {
     uint16_t afi;
     uint8_t safi;
-    size_t pos;
     bgpkt_error rc;
     enum bgpkt_mp_family family;
     if (vlen < 3) {
@@ -1396,58 +1415,8 @@ static bgpkt_error decode_mp_unreach(bgpkt_msg *msg, const uint8_t *v,
     if (family == BGPKT_MP_FLOWSPEC) {
         return flowspec_parse_nlri(msg, 0, v, 3, vlen, value_off, err);
     }
-    pos = 3;
-    while (pos < vlen) {
-        if (family == BGPKT_MP_UNICAST) {
-            if (afi == 1) {
-                bgpkt_prefix prefix;
-                rc = parse_prefix(v, &pos, vlen, &prefix, value_off,
-                                  err);
-                if (rc != BGPKT_OK) {
-                    return rc;
-                }
-                rc = bgpkt_msg_add_mp_prefix(msg, 0, 0, &prefix, NULL);
-            } else {
-                bgpkt_prefix6 prefix6;
-                rc = parse_prefix6(v, &pos, vlen, &prefix6, value_off,
-                                   err);
-                if (rc != BGPKT_OK) {
-                    return rc;
-                }
-                rc = bgpkt_msg_add_mp_prefix(msg, 0, 1, NULL, &prefix6);
-            }
-        } else {
-            struct vpn_scratch scratch;
-            bgpkt_error vrc;
-            memset(&scratch, 0, sizeof(scratch));
-            vrc = vpn_parse_nlri(v, &pos, vlen, afi == 2, 1, &scratch,
-                                 value_off, err);
-            if (vrc != BGPKT_OK) {
-                return vrc;
-            }
-            if (afi == 1) {
-                bgpkt_vpn4_nlri entry;
-                entry.labels = NULL;
-                entry.label_count = 0;
-                entry.rd = scratch.rd;
-                memcpy(entry.prefix.addr, scratch.prefix_addr, 4);
-                entry.prefix.len = scratch.prefix_len;
-                rc = bgpkt_msg_add_mp_vpn(msg, 0, 0, &entry, NULL);
-            } else {
-                bgpkt_vpn6_nlri entry;
-                entry.labels = NULL;
-                entry.label_count = 0;
-                entry.rd = scratch.rd;
-                memcpy(entry.prefix.addr, scratch.prefix_addr, 16);
-                entry.prefix.len = scratch.prefix_len;
-                rc = bgpkt_msg_add_mp_vpn(msg, 0, 1, NULL, &entry);
-            }
-        }
-        if (rc != BGPKT_OK) {
-            return fail(err, rc, value_off, "out of memory");
-        }
-    }
-    return BGPKT_OK;
+    return decode_mp_nlri(msg, 0, v, 3, vlen, family, afi, value_off,
+                          err);
 }
 
 /* Validate one typed attribute value and record the typed view in the
