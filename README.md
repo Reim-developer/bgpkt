@@ -1,2 +1,86 @@
 # bgpkt
-Strict BGP-4 wire codec in C99 (RFC 4271): encode and decode OPEN, UPDATE, NOTIFICATION, KEEPALIVE messages with precise errors.
+
+Strict BGP-4 wire codec in C99 (RFC 4271, RFC 6793).
+
+Bytes in, typed message out, and back. Decode and encode OPEN,
+UPDATE, KEEPALIVE and NOTIFICATION messages. No sockets, no
+session, no RIB, no best-path selection: a codec only.
+
+## What it does
+
+- Decode a complete BGP message from bytes into a typed message,
+  with a precise error (code + byte offset + message) on the first
+  malformed field.
+- Encode a typed message back to wire bytes. Decode followed by
+  encode reproduces the input byte-identically.
+- Build messages with a builder API: OPEN with capabilities
+  (including 4-octet AS), UPDATE with typed path attributes,
+  NOTIFICATION, KEEPALIVE.
+- Strict validation: header marker and length, OPEN version and
+  hold time and router id, capability lengths, attribute flags
+  and lengths, AS_PATH segment structure, prefix lengths and
+  trailing bits, duplicate attributes, required attributes when
+  NLRI is present. Unknown optional attributes are carried as raw
+  bytes, never silently dropped. Unknown well-known attributes
+  are an error.
+- 4-octet AS numbers (RFC 6793) via decode options and the
+  builder API. A repeated AS inside AS_PATH is legal (AS
+  prepending) and never rejected.
+- Pluggable allocator (NULL for the heap default). The caller
+  owns every message; accessors return borrowed pointers.
+
+## What it does not do
+
+ROUTE-REFRESH (type 5) decodes to `BGPKT_ERR_UNSUPPORTED` in
+v0.1.0. MP-BGP, EVPN, FlowSpec, Add-Path, sockets, FSM/session,
+RIB, RPKI, BMP and MRT are out of scope.
+
+## Build
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Requires CMake 3.16+, a C99 compiler and a C++17 compiler for the
+tests (GoogleTest is fetched at configure time). The library
+itself is dependency-free C99, builds with `-Wall -Wextra -Werror`
+and zero warnings on gcc and clang, and is MSVC-clean.
+
+## Use
+
+```c
+#include "bgpkt.h"
+
+bgpkt_msg *msg = NULL;
+bgpkt_decode_error err;
+if (bgpkt_decode(bytes, len, NULL, &msg, &err) != BGPKT_OK) {
+    fprintf(stderr, "decode failed at %u: %s\n",
+            (unsigned)err.offset, err.message);
+}
+uint8_t *wire = NULL;
+size_t wire_len = 0;
+bgpkt_encode(msg, NULL, &wire, &wire_len);
+bgpkt_msg_free(msg);
+free(wire);
+```
+
+See `docs/api.md` for the full API reference, wire-format notes,
+validation rules and ownership rules. See `examples/bgpkt-dump.c`
+for the one-command demo: `bgpkt-dump <hex-string>`.
+
+## Verification
+
+- 76 GoogleTest tests, green on gcc and clang.
+- Differential tests against rustbgpd-wire 0.23.0 on a shared
+  corpus: 29/29 vectors match, 10/10 strict vectors rejected by
+  bgpkt where the oracle is lenient (see
+  `tools/differential/DIVERGENCES.md`).
+- libFuzzer target plus a 41-seed corpus, replayed as an
+  ordinary test on every platform.
+
+## License
+
+Dual-licensed MIT + Apache-2.0. See LICENSE-MIT and
+LICENSE-APACHE.
