@@ -241,10 +241,10 @@ bgpkt_error bgpkt_update_set_mp_reach_raw(bgpkt_msg *msg, uint16_t afi,
     if (nlri == NULL && nlri_len != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (next_hop_len > 32) {
-        /* The raw setter serves untyped families only; no
-         * standardized untyped family needs more than 32 bytes
-         * (the 48-byte form is VPN-only and has a typed setter). */
+    if (next_hop_len > 255) {
+        /* The wire NH-Len field is one octet; a longer next hop
+         * cannot be represented. The stored form heap-allocates
+         * past the 48-byte inline buffer. */
         return BGPKT_ERR_INVALID;
     }
     if ((afi == 1 || afi == 2) && (safi == 1 || safi == 128)) {

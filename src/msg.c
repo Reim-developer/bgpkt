@@ -288,6 +288,13 @@ enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi) {
     return BGPKT_MP_RAW;
 }
 
+/* The next-hop storage base: the heap buffer for a long raw
+ * next hop, the inline buffer otherwise. */
+static uint8_t *mp_reach_nh_base(bgpkt_msg *msg) {
+    return msg->mp_reach_nh_heap != NULL ? msg->mp_reach_nh_heap
+                                         : msg->mp_reach_nh;
+}
+
 /* Sync the borrowed MP view pointers from the owned arrays. */
 static void sync_mp_reach_view(bgpkt_msg *msg) {
     bgpkt_mp_reach *view = &msg->mp_reach_view;
@@ -299,17 +306,19 @@ static void sync_mp_reach_view(bgpkt_msg *msg) {
          * the view exposes the address past the first RD, and the
          * link-local address when the stored form is 48 bytes. */
         view->next_hop =
-            msg->mp_reach_nh_len > 0 ? msg->mp_reach_nh + 8 : NULL;
+            msg->mp_reach_nh_len > 0 ? mp_reach_nh_base(msg) + 8 : NULL;
         view->next_hop_len =
             msg->mp_reach_nh_len == 12 ? 4 : 16;
         view->link_local_next_hop =
-            msg->mp_reach_nh_len == 48 ? msg->mp_reach_nh + 32 : NULL;
+            msg->mp_reach_nh_len == 48 ? mp_reach_nh_base(msg) + 32
+                                       : NULL;
     } else {
         view->next_hop =
-            msg->mp_reach_nh_len > 0 ? msg->mp_reach_nh : NULL;
+            msg->mp_reach_nh_len > 0 ? mp_reach_nh_base(msg) : NULL;
         view->next_hop_len = msg->mp_reach_nh_len;
         view->link_local_next_hop =
-            msg->mp_reach_nh_len == 32 ? msg->mp_reach_nh + 16 : NULL;
+            msg->mp_reach_nh_len == 32 ? mp_reach_nh_base(msg) + 16
+                                       : NULL;
     }
     view->v4 = msg->mp_reach_v4_count > 0 ? msg->mp_reach_v4 : NULL;
     view->v4_count = msg->mp_reach_v4_count;
@@ -363,14 +372,31 @@ bgpkt_error bgpkt_msg_set_mp_header(bgpkt_msg *msg, int reach,
                                     uint16_t afi, uint8_t safi,
                                     const uint8_t *nh, size_t nh_len) {
     if (reach) {
+        if (nh == NULL && nh_len != 0) {
+            return BGPKT_ERR_INVALID;
+        }
         if (nh_len > sizeof(msg->mp_reach_nh)) {
-            return BGPKT_ERR_BAD_ATTRIBUTE;
+            /* A raw family's next hop may be up to 255 bytes
+             * (the wire NH-Len is one octet); heap-allocate it.
+             * The old heap buffer is freed only after the new
+             * one is allocated, so a failed setter leaves the
+             * message unchanged. */
+            uint8_t *heap =
+                bgpkt_alloc_copy_bytes(&msg->alloc, nh, nh_len);
+            if (heap == NULL) {
+                return BGPKT_ERR_NOSPACE;
+            }
+            bgpkt_free(&msg->alloc, msg->mp_reach_nh_heap);
+            msg->mp_reach_nh_heap = heap;
+        } else {
+            if (nh_len > 0) {
+                memcpy(msg->mp_reach_nh, nh, nh_len);
+            }
+            bgpkt_free(&msg->alloc, msg->mp_reach_nh_heap);
+            msg->mp_reach_nh_heap = NULL;
         }
         msg->mp_reach_afi = afi;
         msg->mp_reach_safi = safi;
-        if (nh_len > 0) {
-            memcpy(msg->mp_reach_nh, nh, nh_len);
-        }
         msg->mp_reach_nh_len = nh_len;
         msg->has_mp_reach = 1;
         sync_mp_reach_view(msg);
@@ -749,6 +775,7 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
                            msg->mp_reach_flowspec_count,
                            msg->mp_reach_flowspec_blocks);
         bgpkt_free(&msg->alloc, msg->mp_reach_raw);
+        bgpkt_free(&msg->alloc, msg->mp_reach_nh_heap);
         msg->mp_reach_v4 = NULL;
         msg->mp_reach_v4_count = 0;
         msg->mp_reach_v4_cap = 0;
@@ -772,6 +799,7 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         msg->mp_reach_flowspec_blocks_cap = 0;
         msg->mp_reach_raw = NULL;
         msg->mp_reach_raw_len = 0;
+        msg->mp_reach_nh_heap = NULL;
         msg->mp_reach_nh_len = 0;
         msg->has_mp_reach = 0;
         memset(&msg->mp_reach_view, 0, sizeof(msg->mp_reach_view));

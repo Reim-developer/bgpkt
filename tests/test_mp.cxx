@@ -786,7 +786,9 @@ TEST(Mp, SetBadInputs) {
     EXPECT_EQ(bgpkt_update_set_mp_unreach_raw(msg, 1, 1,
                                               (const uint8_t *)"x", 1),
               BGPKT_ERR_INVALID);
-    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 1, 4, nh, 33,
+    /* A 256-byte next hop exceeds the one-octet NH-Len field. */
+    uint8_t big_nh[256] = {0};
+    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 1, 4, big_nh, 256,
                                             (const uint8_t *)"x", 1),
               BGPKT_ERR_INVALID);
     /* A failed setter leaves the message unchanged. */

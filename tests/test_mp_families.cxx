@@ -742,9 +742,9 @@ TEST(Vpn, SetReachRawRejectsVpn) {
     EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 2, 128, nh, 4, nlri,
                                             3),
               BGPKT_ERR_INVALID);
-    /* A 49-byte next hop exceeds the raw setter's 32-byte cap. */
-    uint8_t big_nh[49] = {0};
-    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 2, 133, big_nh, 49,
+    /* A 256-byte next hop exceeds the one-octet NH-Len field. */
+    uint8_t big_nh[256] = {0};
+    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 2, 133, big_nh, 256,
                                             nlri, 3),
               BGPKT_ERR_INVALID);
     /* IPv6 FlowSpec (2, 133) is still raw-carried: only (1, 133)

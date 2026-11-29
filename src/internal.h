@@ -97,10 +97,13 @@ struct bgpkt_msg {
     uint32_t agg_as;
     uint8_t agg_addr[4];
     /* MP_REACH_NLRI (type 14) typed view. next_hop is stored inline
-     * (at most 48 bytes: 32 for unicast global + link-local, 48 for
-     * a VPN next hop with two RDs). Exactly one of the NLRI lists is
-     * populated: v4 for AFI 1 / SAFI 1, v6 for AFI 2 / SAFI 1, vpn4
-     * for AFI 1 / SAFI 128, vpn6 for AFI 2 / SAFI 128, evpn for
+     * (at most 48 bytes inline: 32 for unicast global +
+     * link-local, 48 for a VPN next hop with two RDs; a raw
+     * family's next hop longer than 48 bytes spills to the heap
+     * buffer mp_reach_nh_heap, up to the 255-byte wire cap).
+     * Exactly one of the NLRI lists is populated: v4 for AFI 1 /
+     * SAFI 1, v6 for AFI 2 / SAFI 1, vpn4 for AFI 1 / SAFI 128,
+     * vpn6 for AFI 2 / SAFI 128, evpn for
      * AFI 25 / SAFI 70, flowspec for AFI 1 / SAFI 133, raw for any
      * other AFI/SAFI. Each VPN entry owns its label array; EVPN
      * routes are self-contained values; each FlowSpec rule owns one
@@ -111,6 +114,12 @@ struct bgpkt_msg {
     uint16_t mp_reach_afi;
     uint8_t mp_reach_safi;
     uint8_t mp_reach_nh[48];
+    /* Heap overflow for a raw family's next hop longer than the
+     * 48-byte inline buffer (the wire NH-Len is one octet, so up
+     * to 255 bytes). NULL when the inline buffer holds the next
+     * hop. Typed families never use this: their next-hop lengths
+     * are at most 48. */
+    uint8_t *mp_reach_nh_heap;
     size_t mp_reach_nh_len;
     bgpkt_prefix *mp_reach_v4;
     size_t mp_reach_v4_count;

@@ -260,3 +260,137 @@ TEST(Hardening, EncodeRejectsUnrepresentableAttrLength) {
         bgpkt_msg_free(msg);
     }
 }
+
+/* BUG F: a raw MP_REACH next hop longer than 48 bytes was
+ * rejected. The next hop lives in a 48-byte inline buffer, and
+ * set_mp_header refused anything larger -- but the wire allows
+ * any NH-Len 0..255 for an untyped family, and the library
+ * promises to carry other AFI/SAFI as validated raw bytes,
+ * never dropped. A 100-byte next hop for AFI 99 / SAFI 99 is
+ * valid wire data. */
+namespace {
+
+/* Build an UPDATE carrying ORIGIN + AS_PATH + MP_REACH for an
+ * untyped family, with a next hop of nh_len bytes (1, 2, 3, ...).
+ * The NLRI is three raw bytes. */
+std::vector<uint8_t> BuildRawMpReachWire(uint16_t afi, uint8_t safi,
+                                         size_t nh_len) {
+    std::vector<uint8_t> nh(nh_len);
+    for (size_t i = 0; i < nh_len; i++) {
+        nh[i] = static_cast<uint8_t>(1 + (i % 250));
+    }
+    std::vector<uint8_t> mp_value;
+    mp_value.push_back(static_cast<uint8_t>(afi >> 8));
+    mp_value.push_back(static_cast<uint8_t>(afi & 0xFF));
+    mp_value.push_back(safi);
+    mp_value.push_back(static_cast<uint8_t>(nh_len));
+    mp_value.insert(mp_value.end(), nh.begin(), nh.end());
+    mp_value.push_back(0); /* reserved */
+    mp_value.push_back(1);
+    mp_value.push_back(2);
+    mp_value.push_back(3); /* raw NLRI */
+    std::vector<uint8_t> attrs = {0x40, 0x01, 0x01, 0x00,
+                                  0x40, 0x02, 0x06, 0x02, 0x02,
+                                  0xfd, 0xe9, 0xfd, 0xea};
+    if (mp_value.size() > 255) {
+        attrs.push_back(0x90);
+        attrs.push_back(0x0e);
+        attrs.push_back(static_cast<uint8_t>(mp_value.size() >> 8));
+        attrs.push_back(static_cast<uint8_t>(mp_value.size() & 0xFF));
+    } else {
+        attrs.push_back(0x80);
+        attrs.push_back(0x0e);
+        attrs.push_back(static_cast<uint8_t>(mp_value.size()));
+    }
+    attrs.insert(attrs.end(), mp_value.begin(), mp_value.end());
+    std::vector<uint8_t> wire(16, 0xFF);
+    size_t total = 19 + 2 + 2 + attrs.size();
+    wire.push_back(static_cast<uint8_t>(total >> 8));
+    wire.push_back(static_cast<uint8_t>(total & 0xFF));
+    wire.push_back(2); /* UPDATE */
+    wire.push_back(0);
+    wire.push_back(0); /* withdrawn length */
+    wire.push_back(static_cast<uint8_t>(attrs.size() >> 8));
+    wire.push_back(static_cast<uint8_t>(attrs.size() & 0xFF));
+    wire.insert(wire.end(), attrs.begin(), attrs.end());
+    return wire;
+}
+
+void ExpectRawMpReach(const std::vector<uint8_t> &wire, size_t nh_len) {
+    bgpkt_msg *msg = DecodeOk(wire.data(), wire.size());
+    ASSERT_NE(msg, nullptr);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
+    ASSERT_NE(reach, nullptr);
+    EXPECT_EQ(reach->afi, 99u);
+    EXPECT_EQ(reach->safi, 99u);
+    EXPECT_EQ(reach->next_hop_len, nh_len);
+    ASSERT_NE(reach->next_hop, nullptr);
+    for (size_t i = 0; i < nh_len; i++) {
+        EXPECT_EQ(reach->next_hop[i],
+                  static_cast<uint8_t>(1 + (i % 250)));
+    }
+    EXPECT_EQ(reach->raw_len, 3u);
+    ASSERT_NE(reach->raw, nullptr);
+    EXPECT_EQ(reach->raw[0], 1u);
+    EXPECT_EQ(reach->raw[1], 2u);
+    EXPECT_EQ(reach->raw[2], 3u);
+    std::vector<uint8_t> back = EncodeOk(msg);
+    EXPECT_EQ(back, wire);
+    bgpkt_msg_free(msg);
+}
+
+}  // namespace
+
+TEST(Hardening, RawMpNextHopLongDecodes) {
+    ExpectRawMpReach(BuildRawMpReachWire(99, 99, 100), 100);
+}
+
+TEST(Hardening, RawMpNextHop48Decodes) {
+    ExpectRawMpReach(BuildRawMpReachWire(99, 99, 48), 48);
+}
+
+TEST(Hardening, RawMpNextHopSetterLong) {
+    const std::array<uint8_t, 3> nlri = {1, 2, 3};
+    const size_t ok_lens[] = {33, 48, 100, 255};
+    for (size_t nh_len : ok_lens) {
+        std::vector<uint8_t> nh(nh_len);
+        for (size_t i = 0; i < nh_len; i++) {
+            nh[i] = static_cast<uint8_t>(1 + (i % 250));
+        }
+        bgpkt_msg *msg = NewUpdate();
+        ASSERT_NE(msg, nullptr);
+        EXPECT_EQ(bgpkt_update_set_origin(msg, 0), BGPKT_OK);
+        AsSegment seg = MakeSegment(1);
+        EXPECT_EQ(bgpkt_update_set_as_path(msg, &seg.seg, 1, 0),
+                  BGPKT_OK);
+        EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 99, 99, nh.data(),
+                                                nh_len, nlri.data(),
+                                                nlri.size()),
+                  BGPKT_OK)
+            << "nh_len=" << nh_len;
+        std::vector<uint8_t> wire = EncodeOk(msg);
+        ASSERT_FALSE(wire.empty());
+        bgpkt_msg_free(msg);
+        bgpkt_msg *back = DecodeOk(wire.data(), wire.size());
+        ASSERT_NE(back, nullptr);
+        const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(back);
+        ASSERT_NE(reach, nullptr);
+        EXPECT_EQ(reach->next_hop_len, nh_len);
+        ASSERT_NE(reach->next_hop, nullptr);
+        EXPECT_EQ(memcmp(reach->next_hop, nh.data(), nh_len), 0);
+        bgpkt_msg_free(back);
+    }
+    /* The wire NH-Len field is one octet: 256 cannot be
+     * represented. */
+    {
+        std::vector<uint8_t> nh(256, 7);
+        bgpkt_msg *msg = NewUpdate();
+        ASSERT_NE(msg, nullptr);
+        EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 99, 99, nh.data(),
+                                                nh.size(), nlri.data(),
+                                                nlri.size()),
+                  BGPKT_ERR_INVALID);
+        EXPECT_EQ(bgpkt_update_mp_reach(msg), nullptr);
+        bgpkt_msg_free(msg);
+    }
+}
