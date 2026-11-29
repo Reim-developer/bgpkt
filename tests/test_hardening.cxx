@@ -176,3 +176,87 @@ TEST(Hardening, AsPathSegmentCount255RoundTrips) {
     EXPECT_EQ(path->segments[0].asns[254], 65255u);
     bgpkt_msg_free(back);
 }
+
+/* BUG C (the >65,535 wart): encode silently truncated attribute
+ * values longer than 65,535 bytes -- it wrote (uint16_t)len for
+ * an extended-length attribute and (uint8_t)len otherwise, so a
+ * 256-byte attribute without the extended bit encoded with a
+ * corrupt length byte and "succeeded". Encode must reject a
+ * length the wire cannot represent instead. */
+TEST(Hardening, EncodeRejectsUnrepresentableAttrLength) {
+    /* 255 bytes without the extended bit: representable, encodes. */
+    {
+        bgpkt_msg *msg = NewUpdate();
+        ASSERT_NE(msg, nullptr);
+        std::vector<uint8_t> value(255, 0xAB);
+        ASSERT_EQ(bgpkt_update_add_attribute_raw(msg, 0x80, 200,
+                                                 value.data(),
+                                                 value.size()),
+                  BGPKT_OK);
+        uint8_t *wire = nullptr;
+        size_t wire_len = 0;
+        EXPECT_EQ(bgpkt_encode(msg, nullptr, &wire, &wire_len),
+                  BGPKT_OK);
+        ASSERT_NE(wire, nullptr);
+        bgpkt_msg *back = DecodeOk(wire, wire_len);
+        ASSERT_NE(back, nullptr);
+        const bgpkt_attr *attr = bgpkt_update_find_attr(back, 200);
+        ASSERT_NE(attr, nullptr);
+        EXPECT_EQ(attr->value_len, 255u);
+        free(wire);
+        bgpkt_msg_free(back);
+        bgpkt_msg_free(msg);
+    }
+    /* 256 bytes without the extended bit: the one-octet length
+     * cannot hold it. */
+    {
+        bgpkt_msg *msg = NewUpdate();
+        ASSERT_NE(msg, nullptr);
+        std::vector<uint8_t> value(256, 0xAB);
+        ASSERT_EQ(bgpkt_update_add_attribute_raw(msg, 0x80, 200,
+                                                 value.data(),
+                                                 value.size()),
+                  BGPKT_OK);
+        uint8_t *wire = nullptr;
+        size_t wire_len = 0;
+        EXPECT_EQ(bgpkt_encode(msg, nullptr, &wire, &wire_len),
+                  BGPKT_ERR_BAD_ATTRIBUTE);
+        EXPECT_EQ(wire, nullptr);
+        bgpkt_msg_free(msg);
+    }
+    /* 65,535 bytes with the extended bit: representable, so the
+     * length check passes and the total-message cap is what
+     * rejects it. */
+    {
+        bgpkt_msg *msg = NewUpdate();
+        ASSERT_NE(msg, nullptr);
+        std::vector<uint8_t> value(65535, 0xAB);
+        ASSERT_EQ(bgpkt_update_add_attribute_raw(msg, 0x90, 200,
+                                                 value.data(),
+                                                 value.size()),
+                  BGPKT_OK);
+        uint8_t *wire = nullptr;
+        size_t wire_len = 0;
+        EXPECT_EQ(bgpkt_encode(msg, nullptr, &wire, &wire_len),
+                  BGPKT_ERR_BAD_LENGTH);
+        EXPECT_EQ(wire, nullptr);
+        bgpkt_msg_free(msg);
+    }
+    /* 65,536 bytes with the extended bit: the two-octet length
+     * cannot hold it. */
+    {
+        bgpkt_msg *msg = NewUpdate();
+        ASSERT_NE(msg, nullptr);
+        std::vector<uint8_t> value(65536, 0xAB);
+        ASSERT_EQ(bgpkt_update_add_attribute_raw(msg, 0x90, 200,
+                                                 value.data(),
+                                                 value.size()),
+                  BGPKT_OK);
+        uint8_t *wire = nullptr;
+        size_t wire_len = 0;
+        EXPECT_EQ(bgpkt_encode(msg, nullptr, &wire, &wire_len),
+                  BGPKT_ERR_BAD_ATTRIBUTE);
+        EXPECT_EQ(wire, nullptr);
+        bgpkt_msg_free(msg);
+    }
+}

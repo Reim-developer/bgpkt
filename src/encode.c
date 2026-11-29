@@ -52,6 +52,15 @@ static bgpkt_error encode_validate_update(const bgpkt_msg *msg) {
         if ((msg->attrs[i].flags & 0x0Fu) != 0) {
             return BGPKT_ERR_BAD_ATTRIBUTE;
         }
+        if ((msg->attrs[i].flags & 0x10u) == 0) {
+            /* A one-octet length field holds at most 255. */
+            if (msg->attrs[i].len > 255) {
+                return BGPKT_ERR_BAD_ATTRIBUTE;
+            }
+        } else if (msg->attrs[i].len > 65535) {
+            /* A two-octet length field holds at most 65,535. */
+            return BGPKT_ERR_BAD_ATTRIBUTE;
+        }
     }
     if (msg->nlri_count > 0) {
         if (!msg->has_origin || !msg->has_as_path ||
