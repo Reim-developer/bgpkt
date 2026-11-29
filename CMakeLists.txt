@@ -107,11 +107,15 @@ if(BGPKT_BUILD_TESTS)
     # tools/differential/). The script builds the Rust oracle with
     # cargo; when the crate cannot be fetched it prints SKIP and
     # exits 0, so an offline tree stays green while the manual
-    # verification run records the real result.
-    add_test(NAME differential
-        COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/differential/run_diff.sh
-            ${CMAKE_CURRENT_SOURCE_DIR}
-            ${CMAKE_CURRENT_BINARY_DIR})
+    # verification run records the real result. Unix-only: the
+    # script is bash, and push-files lands files mode 100644, so
+    # invoke it through bash instead of executing it directly.
+    if(NOT WIN32)
+        add_test(NAME differential
+            COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tools/differential/run_diff.sh
+                ${CMAKE_CURRENT_SOURCE_DIR}
+                ${CMAKE_CURRENT_BINARY_DIR})
+    endif()
 endif()
 
 option(BGPKT_FUZZING "Build libFuzzer targets (clang with libFuzzer only)" OFF)
