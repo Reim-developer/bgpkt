@@ -59,6 +59,14 @@ static bgpkt_error encode_validate_update(const bgpkt_msg *msg) {
             return BGPKT_ERR_BAD_ATTRIBUTE;
         }
     }
+    if (bgpkt_msg_mp_has_nlri(msg, 1)) {
+        /* RFC 4760 section 3: MP_REACH_NLRI requires ORIGIN and
+         * AS_PATH (an empty MP_REACH, the End-of-RIB marker, is
+         * exempt). */
+        if (!msg->has_origin || !msg->has_as_path) {
+            return BGPKT_ERR_BAD_ATTRIBUTE;
+        }
+    }
     return BGPKT_OK;
 }
 

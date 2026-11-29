@@ -2,7 +2,8 @@ cmake_minimum_required(VERSION 3.16)
 project(bgpkt VERSION 0.2.0 LANGUAGES C CXX)
 
 add_library(bgpkt src/alloc.c src/error.c src/version.c src/msg.c
-    src/decode.c src/open.c src/update.c src/encode.c src/route_refresh.c)
+    src/decode.c src/open.c src/update.c src/encode.c src/route_refresh.c
+    src/mp.c)
 target_include_directories(bgpkt PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
@@ -64,6 +65,7 @@ if(BGPKT_BUILD_TESTS)
         tests/test_encode.cxx
         tests/test_adversarial.cxx
         tests/test_route_refresh.cxx
+        tests/test_mp.cxx
     )
     target_link_libraries(bgpkt_tests PRIVATE bgpkt GTest::gtest_main)
     if(MSVC)
@@ -83,6 +85,12 @@ if(BGPKT_BUILD_TESTS)
         COMMAND bgpkt-dump ffffffffffffffffffffffffffffffff001304)
     set_tests_properties(dump_keepalive PROPERTIES
         PASS_REGULAR_EXPRESSION "KEEPALIVE")
+
+    # bgpkt-dump output: decode an MP_REACH_NLRI UPDATE given as hex.
+    add_test(NAME dump_mp_reach_v6
+        COMMAND bgpkt-dump ffffffffffffffffffffffffffffffff004a0200000033400101004002060202fde9fdea800e230002011020010db8000000000000000000000001003020010db800013020010db80002)
+    set_tests_properties(dump_mp_reach_v6 PROPERTIES
+        PASS_REGULAR_EXPRESSION "MP_REACH_NLRI afi=2 safi=1")
 
     # Corpus replay: the same seeds the libFuzzer target uses, run as an
     # ordinary test on every platform. The file list is enumerated at

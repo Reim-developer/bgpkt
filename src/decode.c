@@ -41,26 +41,28 @@ static void clear_err(bgpkt_decode_error *err) {
     }
 }
 
-/* Parse one prefix at *pos within [pos, end). Advances *pos. */
+/* Parse one prefix at *pos within [pos, end). Advances *pos. Error
+ * offsets are reported relative to off_base (0 for body prefixes,
+ * the attribute value offset for MP NLRI). */
 static bgpkt_error parse_prefix(const uint8_t *bytes, size_t *pos,
                                 size_t end, bgpkt_prefix *out,
-                                bgpkt_decode_error *err) {
+                                size_t off_base, bgpkt_decode_error *err) {
     size_t start = *pos;
     uint8_t len;
     size_t nbytes;
     size_t i;
     if (*pos >= end) {
-        return fail(err, BGPKT_ERR_TRUNCATED, start,
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base + start,
                     "prefix truncated at end of block");
     }
     len = bytes[*pos];
     if (len > 32) {
-        return fail(err, BGPKT_ERR_BAD_PREFIX, start,
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + start,
                     "prefix length %u exceeds 32", len);
     }
     nbytes = (size_t)((len + 7) / 8);
     if (*pos + 1 + nbytes > end) {
-        return fail(err, BGPKT_ERR_TRUNCATED, start,
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base + start,
                     "prefix address truncated");
     }
     memset(out->addr, 0, sizeof(out->addr));
@@ -69,8 +71,45 @@ static bgpkt_error parse_prefix(const uint8_t *bytes, size_t *pos,
     }
     out->len = len;
     if (bgpkt_prefix_validate(out) != BGPKT_OK) {
-        return fail(err, BGPKT_ERR_BAD_PREFIX, start,
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + start,
                     "prefix has nonzero trailing bits");
+    }
+    *pos += 1 + nbytes;
+    return BGPKT_OK;
+}
+
+/* Parse one IPv6 prefix at *pos within [pos, end). Advances *pos.
+ * Same offset convention as parse_prefix. */
+static bgpkt_error parse_prefix6(const uint8_t *bytes, size_t *pos,
+                                 size_t end, bgpkt_prefix6 *out,
+                                 size_t off_base,
+                                 bgpkt_decode_error *err) {
+    size_t start = *pos;
+    uint8_t len;
+    size_t nbytes;
+    size_t i;
+    if (*pos >= end) {
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base + start,
+                    "IPv6 prefix truncated at end of block");
+    }
+    len = bytes[*pos];
+    if (len > 128) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + start,
+                    "IPv6 prefix length %u exceeds 128", len);
+    }
+    nbytes = (size_t)((len + 7) / 8);
+    if (*pos + 1 + nbytes > end) {
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base + start,
+                    "IPv6 prefix address truncated");
+    }
+    memset(out->addr, 0, sizeof(out->addr));
+    for (i = 0; i < nbytes; i++) {
+        out->addr[i] = bytes[*pos + 1 + i];
+    }
+    out->len = len;
+    if (bgpkt_prefix6_validate(out) != BGPKT_OK) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + start,
+                    "IPv6 prefix has nonzero trailing bits");
     }
     *pos += 1 + nbytes;
     return BGPKT_OK;
@@ -176,6 +215,169 @@ static bgpkt_error decode_as_path(bgpkt_msg *msg, const uint8_t *v,
     return BGPKT_OK;
 }
 
+/* Nonzero when the AFI/SAFI pair is a unicast family bgpkt parses
+ * fully: IPv4 unicast (1, 1) or IPv6 unicast (2, 1). Any other pair
+ * is carried as validated raw bytes. */
+static int mp_is_unicast(uint16_t afi, uint8_t safi) {
+    return (afi == 1 || afi == 2) && safi == 1;
+}
+
+/* Validate one MP_REACH_NLRI value (RFC 4760 section 3) and record
+ * the typed view in the message. value_off is the offset of the
+ * value bytes in the input. */
+static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
+                                   size_t vlen, size_t value_off,
+                                   bgpkt_decode_error *err) {
+    uint16_t afi;
+    uint8_t safi;
+    size_t nh_len;
+    size_t nlri_start;
+    size_t pos;
+    bgpkt_error rc;
+    if (vlen < 4) {
+        return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off,
+                    "MP_REACH_NLRI length %u is below 4",
+                    (unsigned)vlen);
+    }
+    afi = bgpkt_rd_u16(v);
+    safi = v[2];
+    nh_len = v[3];
+    if (vlen < 4 + nh_len + 1) {
+        return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 3,
+                    "MP_REACH_NLRI next-hop length %u overruns the "
+                    "value",
+                    (unsigned)nh_len);
+    }
+    nlri_start = 4 + nh_len + 1;
+    if (!mp_is_unicast(afi, safi)) {
+        /* Any other AFI/SAFI: carry the NLRI as validated raw bytes.
+         * Only the framing (AFI/SAFI/NH-len/reserved) is checked. */
+        rc = bgpkt_msg_set_mp_raw(msg, 1, afi, safi, v + 4, nh_len,
+                                  v + nlri_start, vlen - nlri_start);
+        if (rc != BGPKT_OK) {
+            return fail(err, rc, value_off, "out of memory");
+        }
+        return BGPKT_OK;
+    }
+    /* Next-hop length rules (same as the oracle): IPv4 unicast takes
+     * 4, 16 or 32 bytes (RFC 8950 allows an IPv6 next hop for IPv4
+     * NLRI), IPv6 unicast takes 16 or 32. A 32-byte next hop is the
+     * global address followed by the IPv6 link-local address. */
+    if (afi == 1) {
+        if (nh_len != 4 && nh_len != 16 && nh_len != 32) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 3,
+                        "MP_REACH_NLRI IPv4 next-hop length %u is not "
+                        "4, 16 or 32",
+                        (unsigned)nh_len);
+        }
+    } else {
+        if (nh_len != 16 && nh_len != 32) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 3,
+                        "MP_REACH_NLRI IPv6 next-hop length %u is not "
+                        "16 or 32",
+                        (unsigned)nh_len);
+        }
+    }
+    /* The next-hop rules are the same as for the NEXT_HOP attribute
+     * (RFC 4760 section 3): an all-zero next hop is rejected, like
+     * 0.0.0.0 for NEXT_HOP. The reserved byte is ignored on receipt
+     * (RFC 4760: set to 0, SHOULD be ignored). */
+    {
+        size_t i;
+        int all_zero = 1;
+        for (i = 0; i < nh_len; i++) {
+            if (v[4 + i] != 0) {
+                all_zero = 0;
+                break;
+            }
+        }
+        if (all_zero) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 4,
+                        "MP_REACH_NLRI next hop must not be all zero");
+        }
+    }
+    rc = bgpkt_msg_set_mp_header(msg, 1, afi, safi, v + 4, nh_len);
+    if (rc != BGPKT_OK) {
+        return fail(err, rc, value_off, "out of memory");
+    }
+    pos = nlri_start;
+    while (pos < vlen) {
+        if (afi == 1) {
+            bgpkt_prefix prefix;
+            rc = parse_prefix(v, &pos, vlen, &prefix, value_off, err);
+            if (rc != BGPKT_OK) {
+                return rc;
+            }
+            rc = bgpkt_msg_add_mp_prefix(msg, 1, 0, &prefix, NULL);
+        } else {
+            bgpkt_prefix6 prefix6;
+            rc = parse_prefix6(v, &pos, vlen, &prefix6, value_off,
+                               err);
+            if (rc != BGPKT_OK) {
+                return rc;
+            }
+            rc = bgpkt_msg_add_mp_prefix(msg, 1, 1, NULL, &prefix6);
+        }
+        if (rc != BGPKT_OK) {
+            return fail(err, rc, value_off, "out of memory");
+        }
+    }
+    return BGPKT_OK;
+}
+
+/* Validate one MP_UNREACH_NLRI value (RFC 4760 section 4) and
+ * record the typed view in the message. */
+static bgpkt_error decode_mp_unreach(bgpkt_msg *msg, const uint8_t *v,
+                                     size_t vlen, size_t value_off,
+                                     bgpkt_decode_error *err) {
+    uint16_t afi;
+    uint8_t safi;
+    size_t pos;
+    bgpkt_error rc;
+    if (vlen < 3) {
+        return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off,
+                    "MP_UNREACH_NLRI length %u is below 3",
+                    (unsigned)vlen);
+    }
+    afi = bgpkt_rd_u16(v);
+    safi = v[2];
+    if (!mp_is_unicast(afi, safi)) {
+        rc = bgpkt_msg_set_mp_raw(msg, 0, afi, safi, NULL, 0, v + 3,
+                                  vlen - 3);
+        if (rc != BGPKT_OK) {
+            return fail(err, rc, value_off, "out of memory");
+        }
+        return BGPKT_OK;
+    }
+    rc = bgpkt_msg_set_mp_header(msg, 0, afi, safi, NULL, 0);
+    if (rc != BGPKT_OK) {
+        return fail(err, rc, value_off, "out of memory");
+    }
+    pos = 3;
+    while (pos < vlen) {
+        if (afi == 1) {
+            bgpkt_prefix prefix;
+            rc = parse_prefix(v, &pos, vlen, &prefix, value_off, err);
+            if (rc != BGPKT_OK) {
+                return rc;
+            }
+            rc = bgpkt_msg_add_mp_prefix(msg, 0, 0, &prefix, NULL);
+        } else {
+            bgpkt_prefix6 prefix6;
+            rc = parse_prefix6(v, &pos, vlen, &prefix6, value_off,
+                               err);
+            if (rc != BGPKT_OK) {
+                return rc;
+            }
+            rc = bgpkt_msg_add_mp_prefix(msg, 0, 1, NULL, &prefix6);
+        }
+        if (rc != BGPKT_OK) {
+            return fail(err, rc, value_off, "out of memory");
+        }
+    }
+    return BGPKT_OK;
+}
+
 /* Validate one typed attribute value and record the typed view in the
  * message. value_off is the offset of the value bytes in the input. */
 static bgpkt_error decode_typed_attr(bgpkt_msg *msg, uint8_t type,
@@ -249,6 +451,10 @@ static bgpkt_error decode_typed_attr(bgpkt_msg *msg, uint8_t type,
             memcpy(msg->agg_addr, v + 2, 4);
         }
         return BGPKT_OK;
+    case 14: /* MP_REACH_NLRI */
+        return decode_mp_reach(msg, v, vlen, value_off, err);
+    case 15: /* MP_UNREACH_NLRI */
+        return decode_mp_unreach(msg, v, vlen, value_off, err);
     default:
         return fail(err, BGPKT_ERR_INVALID, value_off,
                     "internal error: untyped attribute in typed path");
@@ -438,7 +644,7 @@ static bgpkt_error decode_update(bgpkt_msg *msg, const uint8_t *bytes,
     pos = BGPKT_HEADER_LEN + 2;
     while (pos < wend) {
         bgpkt_prefix prefix;
-        rc = parse_prefix(bytes, &pos, wend, &prefix, err);
+        rc = parse_prefix(bytes, &pos, wend, &prefix, 0, err);
         if (rc != BGPKT_OK) {
             return rc;
         }
@@ -532,7 +738,7 @@ static bgpkt_error decode_update(bgpkt_msg *msg, const uint8_t *bytes,
     pos = aend;
     while (pos < len) {
         bgpkt_prefix prefix;
-        rc = parse_prefix(bytes, &pos, len, &prefix, err);
+        rc = parse_prefix(bytes, &pos, len, &prefix, 0, err);
         if (rc != BGPKT_OK) {
             return rc;
         }
@@ -553,6 +759,21 @@ static bgpkt_error decode_update(bgpkt_msg *msg, const uint8_t *bytes,
         if (!msg->has_next_hop) {
             return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, aend,
                         "NLRI present but NEXT_HOP is missing");
+        }
+    }
+    if (bgpkt_msg_mp_has_nlri(msg, 1)) {
+        /* RFC 4760 section 3: an UPDATE carrying MP_REACH_NLRI MUST
+         * also carry ORIGIN and AS_PATH. An empty MP_REACH (the
+         * End-of-RIB marker) is exempt. The NEXT_HOP attribute is
+         * not required here: MP_REACH carries its own next hop, and
+         * a message with no body NLRI SHOULD NOT carry NEXT_HOP. */
+        if (!msg->has_origin) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, aend,
+                        "MP_REACH_NLRI present but ORIGIN is missing");
+        }
+        if (!msg->has_as_path) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, aend,
+                        "MP_REACH_NLRI present but AS_PATH is missing");
         }
     }
     return BGPKT_OK;

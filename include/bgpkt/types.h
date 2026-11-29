@@ -79,6 +79,14 @@ typedef struct bgpkt_prefix {
     uint8_t len;
 } bgpkt_prefix;
 
+/* An IPv6 prefix: addr is the network address in wire order, len is
+ * the prefix length in bits (0..128). Trailing bits beyond len in addr
+ * must be zero. */
+typedef struct bgpkt_prefix6 {
+    uint8_t addr[16];
+    uint8_t len;
+} bgpkt_prefix6;
+
 /* AS_PATH segment types (RFC 4271 5.1.2). */
 #define BGPKT_AS_SET 1
 #define BGPKT_AS_SEQUENCE 2
@@ -125,6 +133,42 @@ typedef struct bgpkt_attr {
     const uint8_t *value;
     size_t value_len;
 } bgpkt_attr;
+
+/* MP_REACH_NLRI (type 14) typed view (RFC 4760 section 3).
+ * next_hop points to next_hop_len bytes owned by the message (4, 16
+ * or 32 bytes); when the next hop is 32 bytes the second 16 bytes
+ * are the IPv6 link-local next hop (RFC 4760 section 3, RFC 2545
+ * section 3) and link_local_next_hop points at them, else it is
+ * NULL. Exactly one of the NLRI views is populated: v4/v4_count
+ * when afi is 1 and safi is 1, v6/v6_count when afi is 2 and safi
+ * is 1, raw/raw_len for any other AFI/SAFI (carried as validated
+ * bytes, never dropped). */
+typedef struct bgpkt_mp_reach {
+    uint16_t afi;
+    uint8_t safi;
+    const uint8_t *next_hop;
+    size_t next_hop_len;
+    const uint8_t *link_local_next_hop;
+    const bgpkt_prefix *v4;
+    size_t v4_count;
+    const bgpkt_prefix6 *v6;
+    size_t v6_count;
+    const uint8_t *raw;
+    size_t raw_len;
+} bgpkt_mp_reach;
+
+/* MP_UNREACH_NLRI (type 15) typed view (RFC 4760 section 4). Same
+ * NLRI rule as bgpkt_mp_reach; no next hop. */
+typedef struct bgpkt_mp_unreach {
+    uint16_t afi;
+    uint8_t safi;
+    const bgpkt_prefix *v4;
+    size_t v4_count;
+    const bgpkt_prefix6 *v6;
+    size_t v6_count;
+    const uint8_t *raw;
+    size_t raw_len;
+} bgpkt_mp_unreach;
 
 /* Decode options. as4_octet nonzero decodes AS_PATH and AGGREGATOR
  * with 4-octet AS numbers (RFC 6793). The default (zero, or a NULL

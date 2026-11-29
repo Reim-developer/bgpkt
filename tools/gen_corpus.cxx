@@ -82,6 +82,18 @@ int main() {
           Vec(kRouteRefreshShort, sizeof(kRouteRefreshShort)));
     Write("route_refresh_orf",
           Vec(kRouteRefreshOrf, sizeof(kRouteRefreshOrf)));
+    Write("update_mp_reach_v6",
+          Vec(kUpdateMpReachV6, sizeof(kUpdateMpReachV6)));
+    Write("update_mp_reach_v4",
+          Vec(kUpdateMpReachV4, sizeof(kUpdateMpReachV4)));
+    Write("update_mp_reach_v6ll",
+          Vec(kUpdateMpReachV6LL, sizeof(kUpdateMpReachV6LL)));
+    Write("update_mp_unreach_v6",
+          Vec(kUpdateMpUnreachV6, sizeof(kUpdateMpUnreachV6)));
+    Write("update_mp_reach_raw",
+          Vec(kUpdateMpReachRaw, sizeof(kUpdateMpReachRaw)));
+    Write("update_mp_reach_v6_empty",
+          Vec(kUpdateMpReachV6Empty, sizeof(kUpdateMpReachV6Empty)));
     v = Vec(kOpen, sizeof(kOpen));
     v[19] = 3;
     Write("open_version3", v);

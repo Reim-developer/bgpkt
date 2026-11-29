@@ -19,6 +19,16 @@ static void print_prefix(const bgpkt_prefix *p) {
            p->addr[3], p->len);
 }
 
+/* IPv6 addresses print as 32 lowercase hex digits: no RFC 5952
+ * compressor in ISO C99. */
+static void print_prefix6(const bgpkt_prefix6 *p) {
+    size_t i;
+    for (i = 0; i < 16; i++) {
+        printf("%02x", p->addr[i]);
+    }
+    printf("/%u", p->len);
+}
+
 static void print_hex(const uint8_t *bytes, size_t len) {
     size_t i;
     for (i = 0; i < len; i++) {
@@ -77,6 +87,8 @@ static void dump_update(const bgpkt_msg *msg) {
     uint32_t v = 0;
     uint32_t as = 0;
     uint8_t addr[4];
+    const bgpkt_mp_reach *reach;
+    const bgpkt_mp_unreach *unreach;
     printf("UPDATE withdrawn=%u nlri=%u attrs=%u\n",
            (unsigned)bgpkt_update_withdrawn_count(msg),
            (unsigned)bgpkt_update_nlri_count(msg),
@@ -109,9 +121,58 @@ static void dump_update(const bgpkt_msg *msg) {
         printf("  AGGREGATOR %u %u.%u.%u.%u\n", as, addr[0], addr[1],
                addr[2], addr[3]);
     }
+    reach = bgpkt_update_mp_reach(msg);
+    if (reach != NULL) {
+        printf("  MP_REACH_NLRI afi=%u safi=%u nh_len=%u nh=",
+               reach->afi, reach->safi, (unsigned)reach->next_hop_len);
+        print_hex(reach->next_hop, reach->next_hop_len);
+        if (reach->link_local_next_hop != NULL) {
+            printf(" link_local=");
+            print_hex(reach->link_local_next_hop, 16);
+        }
+        printf("\n");
+        for (i = 0; i < reach->v4_count; i++) {
+            printf("    mp_nlri ");
+            print_prefix(&reach->v4[i]);
+            printf("\n");
+        }
+        for (i = 0; i < reach->v6_count; i++) {
+            printf("    mp_nlri ");
+            print_prefix6(&reach->v6[i]);
+            printf("\n");
+        }
+        if (reach->raw_len > 0) {
+            printf("    mp_nlri_raw len=%u value=",
+                   (unsigned)reach->raw_len);
+            print_hex(reach->raw, reach->raw_len);
+            printf("\n");
+        }
+    }
+    unreach = bgpkt_update_mp_unreach(msg);
+    if (unreach != NULL) {
+        printf("  MP_UNREACH_NLRI afi=%u safi=%u\n", unreach->afi,
+               unreach->safi);
+        for (i = 0; i < unreach->v4_count; i++) {
+            printf("    mp_nlri ");
+            print_prefix(&unreach->v4[i]);
+            printf("\n");
+        }
+        for (i = 0; i < unreach->v6_count; i++) {
+            printf("    mp_nlri ");
+            print_prefix6(&unreach->v6[i]);
+            printf("\n");
+        }
+        if (unreach->raw_len > 0) {
+            printf("    mp_nlri_raw len=%u value=",
+                   (unsigned)unreach->raw_len);
+            print_hex(unreach->raw, unreach->raw_len);
+            printf("\n");
+        }
+    }
     for (i = 0; i < bgpkt_update_attr_count(msg); i++) {
         const bgpkt_attr *attr = bgpkt_update_attr_at(msg, i);
-        if (attr->type >= 1 && attr->type <= 7) {
+        if ((attr->type >= 1 && attr->type <= 7) || attr->type == 14 ||
+            attr->type == 15) {
             continue; /* already printed above */
         }
         printf("  attr flags=0x%02x type=%u len=%u value=", attr->flags,

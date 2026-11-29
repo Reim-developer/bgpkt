@@ -96,6 +96,38 @@ struct bgpkt_msg {
     int has_aggregator;
     uint32_t agg_as;
     uint8_t agg_addr[4];
+    /* MP_REACH_NLRI (type 14) typed view. next_hop is stored inline
+     * (at most 32 bytes: global + link-local). Exactly one of the
+     * NLRI lists is populated: v4 for AFI 1 / SAFI 1, v6 for AFI 2 /
+     * SAFI 1, raw for any other AFI/SAFI. */
+    int has_mp_reach;
+    uint16_t mp_reach_afi;
+    uint8_t mp_reach_safi;
+    uint8_t mp_reach_nh[32];
+    size_t mp_reach_nh_len;
+    bgpkt_prefix *mp_reach_v4;
+    size_t mp_reach_v4_count;
+    size_t mp_reach_v4_cap;
+    bgpkt_prefix6 *mp_reach_v6;
+    size_t mp_reach_v6_count;
+    size_t mp_reach_v6_cap;
+    uint8_t *mp_reach_raw;
+    size_t mp_reach_raw_len;
+    bgpkt_mp_reach mp_reach_view;
+    /* MP_UNREACH_NLRI (type 15) typed view. Same NLRI rule as above;
+     * no next hop. */
+    int has_mp_unreach;
+    uint16_t mp_unreach_afi;
+    uint8_t mp_unreach_safi;
+    bgpkt_prefix *mp_unreach_v4;
+    size_t mp_unreach_v4_count;
+    size_t mp_unreach_v4_cap;
+    bgpkt_prefix6 *mp_unreach_v6;
+    size_t mp_unreach_v6_count;
+    size_t mp_unreach_v6_cap;
+    uint8_t *mp_unreach_raw;
+    size_t mp_unreach_raw_len;
+    bgpkt_mp_unreach mp_unreach_view;
     /* NOTIFICATION */
     uint8_t notif_code;
     uint8_t notif_subcode;
@@ -126,6 +158,29 @@ void bgpkt_msg_free_segments(bgpkt_msg *msg);
  * trailing bits beyond len zero. Returns BGPKT_OK or
  * BGPKT_ERR_BAD_PREFIX. */
 bgpkt_error bgpkt_prefix_validate(const bgpkt_prefix *prefix);
+
+/* IPv6 prefix validation: len 0..128 and trailing bits beyond len
+ * zero. Returns BGPKT_OK or BGPKT_ERR_BAD_PREFIX. */
+bgpkt_error bgpkt_prefix6_validate(const bgpkt_prefix6 *prefix);
+
+/* MP_REACH_NLRI / MP_UNREACH_NLRI view storage (msg.c). reach is
+ * nonzero for MP_REACH, zero for MP_UNREACH. */
+bgpkt_error bgpkt_msg_set_mp_header(bgpkt_msg *msg, int reach,
+                                    uint16_t afi, uint8_t safi,
+                                    const uint8_t *nh, size_t nh_len);
+bgpkt_error bgpkt_msg_add_mp_prefix(bgpkt_msg *msg, int reach, int v6,
+                                    const bgpkt_prefix *p4,
+                                    const bgpkt_prefix6 *p6);
+bgpkt_error bgpkt_msg_set_mp_raw(bgpkt_msg *msg, int reach, uint16_t afi,
+                                 uint8_t safi, const uint8_t *nh,
+                                 size_t nh_len, const uint8_t *raw,
+                                 size_t raw_len);
+void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach);
+void bgpkt_msg_free_mp(bgpkt_msg *msg);
+
+/* Nonzero when the MP attribute carries NLRI (a parsed prefix or a
+ * nonempty raw NLRI section). */
+int bgpkt_msg_mp_has_nlri(const bgpkt_msg *msg, int reach);
 
 /* Known capability length checks (open.c): returns BGPKT_OK when the
  * capability length is acceptable, BGPKT_ERR_BAD_CAPABILITY otherwise.

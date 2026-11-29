@@ -59,6 +59,7 @@ void bgpkt_msg_free(bgpkt_msg *msg) {
     }
     bgpkt_free(&msg->alloc, msg->attrs);
     bgpkt_msg_free_segments(msg);
+    bgpkt_msg_free_mp(msg);
     bgpkt_free(&msg->alloc, msg->notif_data);
     bgpkt_free(&msg->alloc, msg);
 }
@@ -241,6 +242,230 @@ bgpkt_error bgpkt_prefix_validate(const bgpkt_prefix *prefix) {
     return BGPKT_OK;
 }
 
+bgpkt_error bgpkt_prefix6_validate(const bgpkt_prefix6 *prefix) {
+    size_t i;
+    size_t first_beyond;
+    uint8_t mask;
+    if (prefix == NULL) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (prefix->len > 128) {
+        return BGPKT_ERR_BAD_PREFIX;
+    }
+    if (prefix->len == 128) {
+        return BGPKT_OK;
+    }
+    /* Bits beyond len in the last significant byte must be zero. */
+    if (prefix->len % 8 != 0) {
+        mask = (uint8_t)(0xFFu >> (prefix->len % 8));
+        if ((prefix->addr[prefix->len / 8] & mask) != 0) {
+            return BGPKT_ERR_BAD_PREFIX;
+        }
+    }
+    /* Every address byte past the prefix must be zero. */
+    first_beyond = (size_t)((prefix->len + 7) / 8);
+    for (i = first_beyond; i < 16; i++) {
+        if (prefix->addr[i] != 0) {
+            return BGPKT_ERR_BAD_PREFIX;
+        }
+    }
+    return BGPKT_OK;
+}
+
+/* Sync the borrowed MP view pointers from the owned arrays. */
+static void sync_mp_reach_view(bgpkt_msg *msg) {
+    bgpkt_mp_reach *view = &msg->mp_reach_view;
+    view->afi = msg->mp_reach_afi;
+    view->safi = msg->mp_reach_safi;
+    view->next_hop =
+        msg->mp_reach_nh_len > 0 ? msg->mp_reach_nh : NULL;
+    view->next_hop_len = msg->mp_reach_nh_len;
+    view->link_local_next_hop =
+        msg->mp_reach_nh_len == 32 ? msg->mp_reach_nh + 16 : NULL;
+    view->v4 = msg->mp_reach_v4_count > 0 ? msg->mp_reach_v4 : NULL;
+    view->v4_count = msg->mp_reach_v4_count;
+    view->v6 = msg->mp_reach_v6_count > 0 ? msg->mp_reach_v6 : NULL;
+    view->v6_count = msg->mp_reach_v6_count;
+    view->raw = msg->mp_reach_raw_len > 0 ? msg->mp_reach_raw : NULL;
+    view->raw_len = msg->mp_reach_raw_len;
+}
+
+static void sync_mp_unreach_view(bgpkt_msg *msg) {
+    bgpkt_mp_unreach *view = &msg->mp_unreach_view;
+    view->afi = msg->mp_unreach_afi;
+    view->safi = msg->mp_unreach_safi;
+    view->v4 = msg->mp_unreach_v4_count > 0 ? msg->mp_unreach_v4 : NULL;
+    view->v4_count = msg->mp_unreach_v4_count;
+    view->v6 = msg->mp_unreach_v6_count > 0 ? msg->mp_unreach_v6 : NULL;
+    view->v6_count = msg->mp_unreach_v6_count;
+    view->raw =
+        msg->mp_unreach_raw_len > 0 ? msg->mp_unreach_raw : NULL;
+    view->raw_len = msg->mp_unreach_raw_len;
+}
+
+bgpkt_error bgpkt_msg_set_mp_header(bgpkt_msg *msg, int reach,
+                                    uint16_t afi, uint8_t safi,
+                                    const uint8_t *nh, size_t nh_len) {
+    if (reach) {
+        if (nh_len > sizeof(msg->mp_reach_nh)) {
+            return BGPKT_ERR_BAD_ATTRIBUTE;
+        }
+        msg->mp_reach_afi = afi;
+        msg->mp_reach_safi = safi;
+        if (nh_len > 0) {
+            memcpy(msg->mp_reach_nh, nh, nh_len);
+        }
+        msg->mp_reach_nh_len = nh_len;
+        msg->has_mp_reach = 1;
+        sync_mp_reach_view(msg);
+    } else {
+        if (nh_len != 0) {
+            return BGPKT_ERR_INVALID;
+        }
+        msg->mp_unreach_afi = afi;
+        msg->mp_unreach_safi = safi;
+        msg->has_mp_unreach = 1;
+        sync_mp_unreach_view(msg);
+    }
+    return BGPKT_OK;
+}
+
+bgpkt_error bgpkt_msg_add_mp_prefix(bgpkt_msg *msg, int reach, int v6,
+                                    const bgpkt_prefix *p4,
+                                    const bgpkt_prefix6 *p6) {
+    bgpkt_prefix **list4;
+    size_t *count4;
+    size_t *cap4;
+    bgpkt_prefix6 **list6;
+    size_t *count6;
+    size_t *cap6;
+    if (reach) {
+        list4 = &msg->mp_reach_v4;
+        count4 = &msg->mp_reach_v4_count;
+        cap4 = &msg->mp_reach_v4_cap;
+        list6 = &msg->mp_reach_v6;
+        count6 = &msg->mp_reach_v6_count;
+        cap6 = &msg->mp_reach_v6_cap;
+    } else {
+        list4 = &msg->mp_unreach_v4;
+        count4 = &msg->mp_unreach_v4_count;
+        cap4 = &msg->mp_unreach_v4_cap;
+        list6 = &msg->mp_unreach_v6;
+        count6 = &msg->mp_unreach_v6_count;
+        cap6 = &msg->mp_unreach_v6_cap;
+    }
+    if (v6) {
+        bgpkt_prefix6 *grown;
+        if (*count6 == *cap6) {
+            size_t next = *cap6 == 0 ? 4 : *cap6 * 2;
+            grown = (bgpkt_prefix6 *)bgpkt_realloc(
+                &msg->alloc, *list6, next * sizeof(*grown));
+            if (grown == NULL) {
+                return BGPKT_ERR_NOSPACE;
+            }
+            *list6 = grown;
+            *cap6 = next;
+        }
+        (*list6)[*count6] = *p6;
+        (*count6)++;
+    } else {
+        bgpkt_prefix *grown;
+        if (*count4 == *cap4) {
+            size_t next = *cap4 == 0 ? 4 : *cap4 * 2;
+            grown = (bgpkt_prefix *)bgpkt_realloc(
+                &msg->alloc, *list4, next * sizeof(*grown));
+            if (grown == NULL) {
+                return BGPKT_ERR_NOSPACE;
+            }
+            *list4 = grown;
+            *cap4 = next;
+        }
+        (*list4)[*count4] = *p4;
+        (*count4)++;
+    }
+    if (reach) {
+        sync_mp_reach_view(msg);
+    } else {
+        sync_mp_unreach_view(msg);
+    }
+    return BGPKT_OK;
+}
+
+bgpkt_error bgpkt_msg_set_mp_raw(bgpkt_msg *msg, int reach, uint16_t afi,
+                                 uint8_t safi, const uint8_t *nh,
+                                 size_t nh_len, const uint8_t *raw,
+                                 size_t raw_len) {
+    bgpkt_error rc;
+    uint8_t *copy = NULL;
+    rc = bgpkt_msg_set_mp_header(msg, reach, afi, safi, nh, nh_len);
+    if (rc != BGPKT_OK) {
+        return rc;
+    }
+    if (raw_len > 0) {
+        copy = bgpkt_alloc_copy_bytes(&msg->alloc, raw, raw_len);
+        if (copy == NULL) {
+            return BGPKT_ERR_NOSPACE;
+        }
+    }
+    if (reach) {
+        msg->mp_reach_raw = copy;
+        msg->mp_reach_raw_len = raw_len;
+        sync_mp_reach_view(msg);
+    } else {
+        msg->mp_unreach_raw = copy;
+        msg->mp_unreach_raw_len = raw_len;
+        sync_mp_unreach_view(msg);
+    }
+    return BGPKT_OK;
+}
+
+void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
+    if (reach) {
+        bgpkt_free(&msg->alloc, msg->mp_reach_v4);
+        bgpkt_free(&msg->alloc, msg->mp_reach_v6);
+        bgpkt_free(&msg->alloc, msg->mp_reach_raw);
+        msg->mp_reach_v4 = NULL;
+        msg->mp_reach_v4_count = 0;
+        msg->mp_reach_v4_cap = 0;
+        msg->mp_reach_v6 = NULL;
+        msg->mp_reach_v6_count = 0;
+        msg->mp_reach_v6_cap = 0;
+        msg->mp_reach_raw = NULL;
+        msg->mp_reach_raw_len = 0;
+        msg->mp_reach_nh_len = 0;
+        msg->has_mp_reach = 0;
+        memset(&msg->mp_reach_view, 0, sizeof(msg->mp_reach_view));
+    } else {
+        bgpkt_free(&msg->alloc, msg->mp_unreach_v4);
+        bgpkt_free(&msg->alloc, msg->mp_unreach_v6);
+        bgpkt_free(&msg->alloc, msg->mp_unreach_raw);
+        msg->mp_unreach_v4 = NULL;
+        msg->mp_unreach_v4_count = 0;
+        msg->mp_unreach_v4_cap = 0;
+        msg->mp_unreach_v6 = NULL;
+        msg->mp_unreach_v6_count = 0;
+        msg->mp_unreach_v6_cap = 0;
+        msg->mp_unreach_raw = NULL;
+        msg->mp_unreach_raw_len = 0;
+        msg->has_mp_unreach = 0;
+        memset(&msg->mp_unreach_view, 0, sizeof(msg->mp_unreach_view));
+    }
+}
+
+void bgpkt_msg_free_mp(bgpkt_msg *msg) {
+    bgpkt_msg_clear_mp(msg, 1);
+    bgpkt_msg_clear_mp(msg, 0);
+}
+
+int bgpkt_msg_mp_has_nlri(const bgpkt_msg *msg, int reach) {
+    if (reach) {
+        return msg->mp_reach_v4_count > 0 ||
+               msg->mp_reach_v6_count > 0 || msg->mp_reach_raw_len > 0;
+    }
+    return msg->mp_unreach_v4_count > 0 ||
+           msg->mp_unreach_v6_count > 0 || msg->mp_unreach_raw_len > 0;
+}
+
 bgpkt_error bgpkt_capability_length_check(uint8_t code, size_t len) {
     switch (code) {
     case 1: /* Multiprotocol Extensions: AFI(2) + reserved(1) + SAFI(1) */
@@ -257,7 +482,7 @@ bgpkt_error bgpkt_capability_length_check(uint8_t code, size_t len) {
 }
 
 int bgpkt_attr_is_typed(uint8_t type) {
-    return type >= 1 && type <= 7;
+    return (type >= 1 && type <= 7) || type == 14 || type == 15;
 }
 
 uint8_t bgpkt_attr_expected_flags(uint8_t type) {
@@ -276,6 +501,9 @@ uint8_t bgpkt_attr_expected_flags(uint8_t type) {
         return 0x40;
     case 7: /* AGGREGATOR: optional transitive */
         return 0xC0;
+    case 14: /* MP_REACH_NLRI: optional non-transitive (RFC 4760 3) */
+    case 15: /* MP_UNREACH_NLRI: optional non-transitive (RFC 4760 4) */
+        return 0x80;
     default:
         return 0x00;
     }
