@@ -460,6 +460,62 @@ TEST(Mp, UnreachTrailingBits) {
     DecodeFailsAt(MakeUpdate(attrs), BGPKT_ERR_BAD_PREFIX, 29);
 }
 
+TEST(Mp, UnreachEmptyDecodes) {
+    /* MP_UNREACH with no NLRI at all: a 3-byte value, legal. */
+    std::vector<uint8_t> attrs =
+        Attr(0x80, 15, MpUnreachValue(2, 1, {}));
+    std::vector<uint8_t> wire = MakeUpdate(attrs);
+    bgpkt_msg *msg = DecodeOk(wire.data(), wire.size());
+    ASSERT_NE(msg, nullptr);
+    const bgpkt_mp_unreach *unreach = bgpkt_update_mp_unreach(msg);
+    ASSERT_NE(unreach, nullptr);
+    EXPECT_EQ(unreach->afi, 2);
+    EXPECT_EQ(unreach->safi, 1);
+    EXPECT_EQ(unreach->v4_count, 0u);
+    EXPECT_EQ(unreach->v6_count, 0u);
+    EXPECT_EQ(unreach->raw_len, 0u);
+    EXPECT_EQ(Encode(msg), wire);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Mp, ReachV4With32ByteNextHop) {
+    /* RFC 8950: IPv4 unicast NLRI may carry a 32-byte next hop
+     * (global IPv6 + link-local IPv6). */
+    std::vector<uint8_t> nh32 = kNhV6;
+    const uint8_t ll[16] = {0xFE, 0x80, 0, 0, 0, 0, 0, 0,
+                            0,    0,    0, 0, 0, 0, 0, 0x01};
+    nh32.insert(nh32.end(), ll, ll + 16);
+    std::vector<uint8_t> attrs = Concat3(
+        Origin(), AsPath(),
+        Attr(0x80, 14,
+             MpReachValue(1, 1, nh32, {0x18, 0xCB, 0x00, 0x71})));
+    std::vector<uint8_t> wire = MakeUpdate(attrs);
+    bgpkt_msg *msg = DecodeOk(wire.data(), wire.size());
+    ASSERT_NE(msg, nullptr);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
+    ASSERT_NE(reach, nullptr);
+    EXPECT_EQ(reach->afi, 1);
+    EXPECT_EQ(reach->next_hop_len, 32u);
+    ASSERT_NE(reach->link_local_next_hop, nullptr);
+    EXPECT_EQ(reach->link_local_next_hop[0], 0xFE);
+    EXPECT_EQ(reach->link_local_next_hop[15], 0x01);
+    ASSERT_NE(reach->v4, nullptr);
+    EXPECT_EQ(reach->v4_count, 1u);
+    EXPECT_EQ(reach->v4[0].len, 24);
+    EXPECT_EQ(reach->v4[0].addr[0], 0xCB);
+    EXPECT_EQ(Encode(msg), wire);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Mp, ReachNextHopLength255Overrun) {
+    /* NH-len 255 with only 2 value bytes after it: the next hop
+     * overruns the value. The NH-len byte is at 42. */
+    std::vector<uint8_t> attrs = Concat3(
+        Origin(), AsPath(),
+        Attr(0x80, 14, {0x00, 0x02, 0x01, 0xFF, 0x20, 0x01}));
+    DecodeFailsAt(MakeUpdate(attrs), BGPKT_ERR_BAD_ATTRIBUTE, 42);
+}
+
 TEST(Mp, UnreachBadFlags) {
     /* MP_UNREACH is optional non-transitive: flags must be 0x80. The
      * attribute starts at 23. */

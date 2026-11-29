@@ -1,4 +1,4 @@
-# bgpkt API reference (v0.1.0)
+# bgpkt API reference (v0.2.0)
 
 Umbrella header: `bgpkt.h`. All public functions use the `bgpkt_`
 prefix. The library is C99, dependency-free, and builds with
@@ -205,6 +205,30 @@ bgpkt_error bgpkt_update_add_attribute_raw(bgpkt_msg *msg, uint8_t flags,
                                            uint8_t type,
                                            const uint8_t *value,
                                            size_t value_len);
+bgpkt_error bgpkt_update_set_mp_reach(bgpkt_msg *msg,
+                                      const uint8_t *next_hop,
+                                      const bgpkt_prefix *prefixes,
+                                      size_t count);
+bgpkt_error bgpkt_update_set_mp_reach6(
+    bgpkt_msg *msg, const uint8_t *next_hop,
+    const uint8_t *link_local_next_hop, const bgpkt_prefix6 *prefixes,
+    size_t count);
+bgpkt_error bgpkt_update_set_mp_reach_raw(bgpkt_msg *msg, uint16_t afi,
+                                          uint8_t safi,
+                                          const uint8_t *next_hop,
+                                          size_t next_hop_len,
+                                          const uint8_t *nlri,
+                                          size_t nlri_len);
+bgpkt_error bgpkt_update_set_mp_unreach(bgpkt_msg *msg,
+                                        const bgpkt_prefix *prefixes,
+                                        size_t count);
+bgpkt_error bgpkt_update_set_mp_unreach6(bgpkt_msg *msg,
+                                         const bgpkt_prefix6 *prefixes,
+                                         size_t count);
+bgpkt_error bgpkt_update_set_mp_unreach_raw(bgpkt_msg *msg, uint16_t afi,
+                                            uint8_t safi,
+                                            const uint8_t *nlri,
+                                            size_t nlri_len);
 ```
 
 Setting an attribute that is already present returns
@@ -212,8 +236,79 @@ Setting an attribute that is already present returns
 for AS_PATH and AGGREGATOR: a later setter that disagrees with
 the recorded size returns `BGPKT_ERR_BAD_ATTRIBUTE`. An AS that
 does not fit the selected width is `BGPKT_ERR_BAD_ATTRIBUTE`.
-`bgpkt_update_add_attribute_raw()` rejects well-known types 1-7
-(use the typed setters) and flags with unused low bits set.
+`bgpkt_update_add_attribute_raw()` rejects typed types 1-7 and
+14-15 (use the typed setters) and flags with unused low bits set.
+A setter that takes a value longer than 255 bytes sets the
+extended-length bit (`0x10`) automatically; decode keeps wire
+flags verbatim.
+
+## MP_REACH_NLRI / MP_UNREACH_NLRI
+
+```c
+typedef struct {
+    uint8_t addr[16];
+    uint8_t len; /* 0..128 */
+} bgpkt_prefix6;
+
+typedef struct {
+    uint16_t afi;
+    uint8_t safi;
+    const uint8_t *next_hop;            /* borrowed, NULL when empty */
+    size_t next_hop_len;                /* 4, 16 or 32 */
+    const uint8_t *link_local_next_hop; /* borrowed, NULL unless 32 */
+    const bgpkt_prefix *v4;             /* borrowed, NULL when empty */
+    size_t v4_count;
+    const bgpkt_prefix6 *v6;            /* borrowed, NULL when empty */
+    size_t v6_count;
+    const uint8_t *raw;                 /* borrowed, NULL when empty */
+    size_t raw_len;
+} bgpkt_mp_reach;
+
+typedef struct {
+    uint16_t afi;
+    uint8_t safi;
+    const bgpkt_prefix *v4;
+    size_t v4_count;
+    const bgpkt_prefix6 *v6;
+    size_t v6_count;
+    const uint8_t *raw;
+    size_t raw_len;
+} bgpkt_mp_unreach;
+
+const bgpkt_mp_reach *bgpkt_update_mp_reach(const bgpkt_msg *msg);
+const bgpkt_mp_unreach *bgpkt_update_mp_unreach(const bgpkt_msg *msg);
+```
+
+The accessors return `NULL` when the attribute is absent; otherwise
+a borrowed view of the attribute (see the ownership rules).
+
+IPv4 unicast (AFI 1, SAFI 1) and IPv6 unicast (AFI 2, SAFI 1) NLRI
+is parsed fully: `v4` / `v6` hold the prefixes, with the same
+strictness as body NLRI (prefix length, trailing bits). Any other
+AFI/SAFI is carried as validated raw bytes in `raw`: only the
+framing is checked (AFI, SAFI, next-hop length, reserved byte),
+the NLRI bytes are never interpreted and never dropped.
+
+MP_REACH next-hop rules (RFC 4760 section 3): IPv4 unicast takes
+a 4, 16 or 32-byte next hop (16/32 is an IPv6 next hop, RFC 8950),
+IPv6 unicast takes 16 or 32 bytes. A 32-byte next hop is the
+global address followed by the IPv6 link-local address, exposed
+separately as `link_local_next_hop`. An all-zero next hop is
+rejected, like 0.0.0.0 for NEXT_HOP. The reserved byte after the
+next hop is ignored on receipt and written as 0 by the builders.
+
+The typed setters take IPv4 or IPv6 prefixes; the raw setters take
+verbatim NLRI bytes for any other AFI/SAFI and reject (1, 1) and
+(2, 1) — use the typed setters for those. The raw setters reject
+a next hop longer than 32 bytes: the view stores it inline, and
+no standardized family needs more. An empty prefix list is legal:
+an empty MP_REACH is the End-of-RIB marker, an empty MP_UNREACH
+withdraws nothing.
+
+An UPDATE whose MP_REACH carries NLRI must also carry ORIGIN and
+AS_PATH (RFC 4760 section 3); an empty MP_REACH is exempt, and
+MP_UNREACH requires no other attributes. A type-3 NEXT_HOP
+alongside MP_REACH is accepted and ignored, as the RFC directs.
 
 ## ROUTE-REFRESH
 
@@ -295,15 +390,17 @@ are transitive, so ORIGIN, AS_PATH and NEXT_HOP carry `0x40`):
 | 5 | LOCAL_PREF | `0x40` | 4-byte uint32 |
 | 6 | ATOMIC_AGGREGATE | `0x40` | 0 bytes |
 | 7 | AGGREGATOR | `0xC0` | 6 bytes (2-octet AS + IPv4) or 8 in 4-octet mode |
+| 14 | MP_REACH_NLRI | `0x80` | AFI (2), SAFI (1), NH-len (1), next hop, reserved (1), NLRI; see above |
+| 15 | MP_UNREACH_NLRI | `0x80` | AFI (2), SAFI (1), NLRI; see above |
 
 Flags that do not match the type, and the Partial bit on a
 well-known attribute, are `BGPKT_ERR_BAD_ATTRIBUTE`. A duplicate
 attribute type in one UPDATE is `BGPKT_ERR_DUPLICATE_ATTRIBUTE`.
 An unknown attribute with the Optional bit clear is
 `BGPKT_ERR_BAD_ATTRIBUTE`. Unknown optional attributes (including
-MP_REACH (14), MP_UNREACH (15), EXTENDED_COMMUNITIES (16),
-AS4_PATH (17), AS4_AGGREGATOR (18)) are carried as raw bytes with
-length validation, never silently dropped.
+EXTENDED_COMMUNITIES (16), AS4_PATH (17), AS4_AGGREGATOR (18))
+are carried as raw bytes with length validation, never silently
+dropped.
 
 An empty AS_PATH (zero segments) is legal: a locally originated
 route sent over iBGP carries no segments. A repeated AS inside
@@ -313,19 +410,22 @@ structure (bad segment type, zero-count segment, truncated
 segment), not a repeated AS.
 
 When NLRI is non-empty, ORIGIN, AS_PATH and NEXT_HOP must be
-present, else `BGPKT_ERR_BAD_ATTRIBUTE`. A pure-withdraw UPDATE
-(empty NLRI, empty attributes) is legal.
+present, else `BGPKT_ERR_BAD_ATTRIBUTE`. The same rule applies
+to MP_REACH_NLRI with non-empty NLRI, except NEXT_HOP is not
+required there (MP_REACH carries its own next hop). A
+pure-withdraw UPDATE (empty NLRI, empty attributes) is legal.
 
-Prefixes (withdrawn and NLRI): length byte 0..32 for IPv4 (else
-`BGPKT_ERR_BAD_PREFIX`), then `ceil(len/8)` bytes; trailing bits
-beyond the length must be zero (else `BGPKT_ERR_BAD_PREFIX`), and
-every address byte past the prefix must be zero (a prefix is a
-network address, not a host address). A prefix cut short by the
-end of its block is `BGPKT_ERR_TRUNCATED`. NLRI parsing must
-consume exactly to the end of the message.
+Prefixes (withdrawn and NLRI): length byte 0..32 for IPv4, 0..128
+for IPv6 (else `BGPKT_ERR_BAD_PREFIX`), then `ceil(len/8)` bytes;
+trailing bits beyond the length must be zero (else
+`BGPKT_ERR_BAD_PREFIX`), and every address byte past the prefix
+must be zero (a prefix is a network address, not a host address).
+A prefix cut short by the end of its block is
+`BGPKT_ERR_TRUNCATED`. NLRI parsing must consume exactly to the
+end of the message.
 
 ## Version
 
-`BGPKT_VERSION_MAJOR 0`, `BGPKT_VERSION_MINOR 1`,
+`BGPKT_VERSION_MAJOR 0`, `BGPKT_VERSION_MINOR 2`,
 `BGPKT_VERSION_PATCH 0`. `bgpkt_version_string()` returns
-`"0.1.0"`.
+`"0.2.0"`.

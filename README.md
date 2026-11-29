@@ -1,6 +1,7 @@
 # bgpkt
 
-Strict BGP-4 wire codec in C99 (RFC 4271, RFC 6793, RFC 4760).
+Strict BGP-4 wire codec in C99 (RFC 4271, RFC 6793, RFC 4760,
+RFC 2918).
 
 Bytes in, typed message out, and back. Decode and encode OPEN,
 UPDATE, KEEPALIVE, NOTIFICATION and ROUTE-REFRESH messages. No
@@ -14,8 +15,16 @@ sockets, no session, no RIB, no best-path selection: a codec only.
 - Encode a typed message back to wire bytes. Decode followed by
   encode reproduces the input byte-identically.
 - Build messages with a builder API: OPEN with capabilities
-  (including 4-octet AS), UPDATE with typed path attributes,
-  NOTIFICATION, KEEPALIVE.
+  (including 4-octet AS and Multiprotocol Extensions), UPDATE with
+  typed path attributes, NOTIFICATION, KEEPALIVE, ROUTE-REFRESH.
+- MP-BGP (RFC 4760): MP_REACH_NLRI and MP_UNREACH_NLRI typed for
+  IPv4 unicast (AFI 1, SAFI 1) and IPv6 unicast (AFI 2, SAFI 1),
+  including the 32-byte global + link-local next hop and the
+  IPv6 next hop for IPv4 NLRI (RFC 8950). Any other AFI/SAFI is
+  carried as validated raw bytes, never silently dropped.
+- ROUTE-REFRESH (RFC 2918, RFC 7313): decode and encode, any
+  AFI/SAFI/subtype, including the BoRR/EoRR demarcation
+  subtypes. ORF sections (RFC 5291) are rejected, not decoded.
 - Strict validation: header marker and length, OPEN version and
   hold time and router id, capability lengths, attribute flags
   and lengths, AS_PATH segment structure, prefix lengths and
@@ -74,12 +83,13 @@ for the one-command demo: `bgpkt-dump <hex-string>`.
 
 ## Verification
 
-- 76 GoogleTest tests, green on gcc and clang.
+- 128 GoogleTest tests, green on gcc and clang.
 - Differential tests against rustbgpd-wire 0.23.0 on a shared
-  corpus: 29/29 vectors match, 10/10 strict vectors rejected by
-  bgpkt where the oracle is lenient (see
+  corpus: 52/52 vectors match, 19/19 strict vectors rejected by
+  bgpkt where the oracle is lenient, 4/4 lenient vectors accepted
+  by bgpkt where the oracle rejects (see
   `tools/differential/DIVERGENCES.md`).
-- libFuzzer target plus a 41-seed corpus, replayed as an
+- libFuzzer target plus a 53-seed corpus, replayed as an
   ordinary test on every platform.
 
 ## License
