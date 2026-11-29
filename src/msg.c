@@ -279,6 +279,9 @@ enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi) {
     if ((afi == 1 || afi == 2) && safi == 128) {
         return BGPKT_MP_VPN;
     }
+    if (afi == 25 && safi == 70) {
+        return BGPKT_MP_EVPN;
+    }
     return BGPKT_MP_RAW;
 }
 
@@ -315,6 +318,10 @@ static void sync_mp_reach_view(bgpkt_msg *msg) {
     view->vpn6 =
         msg->mp_reach_vpn6_count > 0 ? msg->mp_reach_vpn6 : NULL;
     view->vpn6_count = msg->mp_reach_vpn6_count;
+    view->evpn =
+        msg->mp_reach_evpn_count > 0 ? msg->mp_reach_evpn : NULL;
+    view->evpn_count = msg->mp_reach_evpn_count;
+    view->evpn_discarded = msg->mp_reach_evpn_discarded;
     view->raw = msg->mp_reach_raw_len > 0 ? msg->mp_reach_raw : NULL;
     view->raw_len = msg->mp_reach_raw_len;
 }
@@ -333,6 +340,10 @@ static void sync_mp_unreach_view(bgpkt_msg *msg) {
     view->vpn6 =
         msg->mp_unreach_vpn6_count > 0 ? msg->mp_unreach_vpn6 : NULL;
     view->vpn6_count = msg->mp_unreach_vpn6_count;
+    view->evpn =
+        msg->mp_unreach_evpn_count > 0 ? msg->mp_unreach_evpn : NULL;
+    view->evpn_count = msg->mp_unreach_evpn_count;
+    view->evpn_discarded = msg->mp_unreach_evpn_discarded;
     view->raw =
         msg->mp_unreach_raw_len > 0 ? msg->mp_unreach_raw : NULL;
     view->raw_len = msg->mp_unreach_raw_len;
@@ -507,6 +518,51 @@ bgpkt_error bgpkt_msg_add_mp_vpn(bgpkt_msg *msg, int reach, int v6,
     return BGPKT_OK;
 }
 
+bgpkt_error bgpkt_msg_add_mp_evpn(bgpkt_msg *msg, int reach,
+                                  const bgpkt_evpn_route *route) {
+    bgpkt_evpn_route **list;
+    size_t *count;
+    size_t *cap;
+    bgpkt_evpn_route *grown;
+    if (reach) {
+        list = &msg->mp_reach_evpn;
+        count = &msg->mp_reach_evpn_count;
+        cap = &msg->mp_reach_evpn_cap;
+    } else {
+        list = &msg->mp_unreach_evpn;
+        count = &msg->mp_unreach_evpn_count;
+        cap = &msg->mp_unreach_evpn_cap;
+    }
+    if (*count == *cap) {
+        size_t next = *cap == 0 ? 4 : *cap * 2;
+        grown = (bgpkt_evpn_route *)bgpkt_realloc(
+            &msg->alloc, *list, next * sizeof(*grown));
+        if (grown == NULL) {
+            return BGPKT_ERR_NOSPACE;
+        }
+        *list = grown;
+        *cap = next;
+    }
+    (*list)[*count] = *route;
+    (*count)++;
+    if (reach) {
+        sync_mp_reach_view(msg);
+    } else {
+        sync_mp_unreach_view(msg);
+    }
+    return BGPKT_OK;
+}
+
+void bgpkt_msg_count_mp_evpn_discarded(bgpkt_msg *msg, int reach) {
+    if (reach) {
+        msg->mp_reach_evpn_discarded++;
+        sync_mp_reach_view(msg);
+    } else {
+        msg->mp_unreach_evpn_discarded++;
+        sync_mp_unreach_view(msg);
+    }
+}
+
 bgpkt_error bgpkt_msg_set_mp_raw(bgpkt_msg *msg, int reach, uint16_t afi,
                                  uint8_t safi, const uint8_t *nh,
                                  size_t nh_len, const uint8_t *raw,
@@ -560,6 +616,7 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         free_vpn_list(&msg->alloc, msg->mp_reach_vpn4,
                       msg->mp_reach_vpn4_count, msg->mp_reach_vpn6,
                       msg->mp_reach_vpn6_count);
+        bgpkt_free(&msg->alloc, msg->mp_reach_evpn);
         bgpkt_free(&msg->alloc, msg->mp_reach_raw);
         msg->mp_reach_v4 = NULL;
         msg->mp_reach_v4_count = 0;
@@ -573,6 +630,10 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         msg->mp_reach_vpn6 = NULL;
         msg->mp_reach_vpn6_count = 0;
         msg->mp_reach_vpn6_cap = 0;
+        msg->mp_reach_evpn = NULL;
+        msg->mp_reach_evpn_count = 0;
+        msg->mp_reach_evpn_cap = 0;
+        msg->mp_reach_evpn_discarded = 0;
         msg->mp_reach_raw = NULL;
         msg->mp_reach_raw_len = 0;
         msg->mp_reach_nh_len = 0;
@@ -584,6 +645,7 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         free_vpn_list(&msg->alloc, msg->mp_unreach_vpn4,
                       msg->mp_unreach_vpn4_count, msg->mp_unreach_vpn6,
                       msg->mp_unreach_vpn6_count);
+        bgpkt_free(&msg->alloc, msg->mp_unreach_evpn);
         bgpkt_free(&msg->alloc, msg->mp_unreach_raw);
         msg->mp_unreach_v4 = NULL;
         msg->mp_unreach_v4_count = 0;
@@ -597,6 +659,10 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         msg->mp_unreach_vpn6 = NULL;
         msg->mp_unreach_vpn6_count = 0;
         msg->mp_unreach_vpn6_cap = 0;
+        msg->mp_unreach_evpn = NULL;
+        msg->mp_unreach_evpn_count = 0;
+        msg->mp_unreach_evpn_cap = 0;
+        msg->mp_unreach_evpn_discarded = 0;
         msg->mp_unreach_raw = NULL;
         msg->mp_unreach_raw_len = 0;
         msg->has_mp_unreach = 0;
@@ -614,12 +680,18 @@ int bgpkt_msg_mp_has_nlri(const bgpkt_msg *msg, int reach) {
         return msg->mp_reach_v4_count > 0 ||
                msg->mp_reach_v6_count > 0 ||
                msg->mp_reach_vpn4_count > 0 ||
-               msg->mp_reach_vpn6_count > 0 || msg->mp_reach_raw_len > 0;
+               msg->mp_reach_vpn6_count > 0 ||
+               msg->mp_reach_evpn_count > 0 ||
+               msg->mp_reach_evpn_discarded > 0 ||
+               msg->mp_reach_raw_len > 0;
     }
     return msg->mp_unreach_v4_count > 0 ||
            msg->mp_unreach_v6_count > 0 ||
            msg->mp_unreach_vpn4_count > 0 ||
-           msg->mp_unreach_vpn6_count > 0 || msg->mp_unreach_raw_len > 0;
+           msg->mp_unreach_vpn6_count > 0 ||
+           msg->mp_unreach_evpn_count > 0 ||
+           msg->mp_unreach_evpn_discarded > 0 ||
+           msg->mp_unreach_raw_len > 0;
 }
 
 uint8_t bgpkt_attr_flags_for_len(uint8_t flags, size_t len) {

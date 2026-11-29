@@ -1,4 +1,5 @@
-/* bgpkt VPN MP-BGP tests (AFI 1/2, SAFI 128, RFC 4364 / RFC 8277):
+/* bgpkt VPN and EVPN MP-BGP tests (AFI 1/2, SAFI 128, RFC 4364 /
+ * RFC 8277; AFI 25, SAFI 70, RFC 7432 / RFC 9136 / RFC 9251):
  * decode, accessors, encode round-trip, builders, and the
  * hostile-input rejections. */
 #include <cstring>
@@ -786,5 +787,524 @@ TEST(Vpn, SetReachVpn4EmptyIsEndOfRib) {
     bgpkt_msg *msg2 = DecodeOkVec(wire);
     ASSERT_NE(msg2, nullptr);
     EXPECT_NE(bgpkt_update_mp_reach(msg2), nullptr);
+    bgpkt_msg_free(msg2);
+}
+
+
+/* --- EVPN --- */
+
+namespace {
+
+const uint8_t kZeroEsi[10] = {0};
+
+bgpkt_evpn_route EvpnType1(const bgpkt_rd &rd, const uint8_t esi[10],
+                           uint32_t tag, uint32_t label) {
+    bgpkt_evpn_route r;
+    memset(&r, 0, sizeof(r));
+    r.type = 1;
+    r.u.ead.rd = rd;
+    memcpy(r.u.ead.esi, esi, 10);
+    r.u.ead.ethernet_tag = tag;
+    r.u.ead.label = Label(label, 0, 1);
+    return r;
+}
+
+bgpkt_evpn_route EvpnType2(const bgpkt_rd &rd, const uint8_t esi[10],
+                           uint32_t tag, const uint8_t mac[6],
+                           const uint8_t *ip, uint8_t ip_len,
+                           uint32_t label1, int label2_present,
+                           uint32_t label2) {
+    bgpkt_evpn_route r;
+    memset(&r, 0, sizeof(r));
+    r.type = 2;
+    r.u.mac_ip.rd = rd;
+    memcpy(r.u.mac_ip.esi, esi, 10);
+    r.u.mac_ip.ethernet_tag = tag;
+    memcpy(r.u.mac_ip.mac, mac, 6);
+    r.u.mac_ip.ip_len = ip_len;
+    if (ip_len > 0 && ip != NULL) {
+        memcpy(r.u.mac_ip.ip, ip, ip_len);
+    }
+    r.u.mac_ip.label1 = Label(label1, 0, 1);
+    r.u.mac_ip.label2_present = label2_present;
+    r.u.mac_ip.label2 = Label(label2, 0, 1);
+    return r;
+}
+
+bgpkt_evpn_route EvpnType3(const bgpkt_rd &rd, uint32_t tag,
+                           const uint8_t *orig, uint8_t orig_len) {
+    bgpkt_evpn_route r;
+    memset(&r, 0, sizeof(r));
+    r.type = 3;
+    r.u.imet.rd = rd;
+    r.u.imet.ethernet_tag = tag;
+    r.u.imet.originator_ip_len = orig_len;
+    memcpy(r.u.imet.originator_ip, orig, orig_len);
+    return r;
+}
+
+bgpkt_evpn_route EvpnType4(const bgpkt_rd &rd, const uint8_t esi[10],
+                           const uint8_t *orig, uint8_t orig_len) {
+    bgpkt_evpn_route r;
+    memset(&r, 0, sizeof(r));
+    r.type = 4;
+    r.u.es.rd = rd;
+    memcpy(r.u.es.esi, esi, 10);
+    r.u.es.originator_ip_len = orig_len;
+    memcpy(r.u.es.originator_ip, orig, orig_len);
+    return r;
+}
+
+bgpkt_evpn_route EvpnType5(const bgpkt_rd &rd, const uint8_t esi[10],
+                           uint32_t tag, const uint8_t *prefix,
+                           uint8_t prefix_len, int is_v6,
+                           const uint8_t *gateway, uint8_t gateway_len,
+                           uint32_t label) {
+    bgpkt_evpn_route r;
+    memset(&r, 0, sizeof(r));
+    r.type = 5;
+    r.u.ip_prefix.rd = rd;
+    memcpy(r.u.ip_prefix.esi, esi, 10);
+    r.u.ip_prefix.ethernet_tag = tag;
+    r.u.ip_prefix.prefix_len = prefix_len;
+    r.u.ip_prefix.prefix_is_v6 = is_v6;
+    memcpy(r.u.ip_prefix.prefix_addr, prefix, is_v6 ? 16 : 4);
+    r.u.ip_prefix.gateway_len = gateway_len;
+    memcpy(r.u.ip_prefix.gateway, gateway, gateway_len);
+    r.u.ip_prefix.label = Label(label, 0, 1);
+    return r;
+}
+
+bgpkt_evpn_route EvpnType6(const bgpkt_rd &rd, uint32_t tag,
+                           const uint8_t *src, uint8_t src_len,
+                           const uint8_t *grp, uint8_t grp_len,
+                           const uint8_t *orig, uint8_t orig_len,
+                           uint8_t flags) {
+    bgpkt_evpn_route r;
+    memset(&r, 0, sizeof(r));
+    r.type = 6;
+    r.u.smet.rd = rd;
+    r.u.smet.ethernet_tag = tag;
+    r.u.smet.source_ip_len = src_len;
+    if (src_len > 0) {
+        memcpy(r.u.smet.source_ip, src, src_len);
+    }
+    r.u.smet.group_ip_len = grp_len;
+    if (grp_len > 0) {
+        memcpy(r.u.smet.group_ip, grp, grp_len);
+    }
+    r.u.smet.originator_ip_len = orig_len;
+    memcpy(r.u.smet.originator_ip, orig, orig_len);
+    r.u.smet.flags = flags;
+    return r;
+}
+
+/* One EVPN route on the wire: type + length + payload. */
+std::vector<uint8_t> EvpnRouteWire(uint8_t type,
+                                   const std::vector<uint8_t> &payload) {
+    std::vector<uint8_t> out = {type,
+                                static_cast<uint8_t>(payload.size())};
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+/* One EVPN MP_REACH attribute value: AFI 25, SAFI 70, 4-byte next
+ * hop 10.0.0.1, then the given NLRI bytes. */
+std::vector<uint8_t> EvpnReachValue(const std::vector<uint8_t> &nlri) {
+    return MpReachValue(25, 70, {0x0A, 0x00, 0x00, 0x01}, nlri);
+}
+
+/* A complete UPDATE with ORIGIN + AS_PATH + the given EVPN
+ * MP_REACH value. */
+std::vector<uint8_t> EvpnReachUpdate(const std::vector<uint8_t> &nlri) {
+    return MakeUpdate(
+        Concat3(Origin(), AsPath(), Attr(0x80, 14, EvpnReachValue(nlri))));
+}
+
+}  // namespace
+
+TEST(Evpn, ReachDecodes) {
+    const bgpkt_evpn_route *routes;
+    const uint8_t esi1[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const uint8_t esi2[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 0x0A};
+    bgpkt_msg *msg = DecodeOk(kUpdateMpReachEvpn,
+                              sizeof(kUpdateMpReachEvpn));
+    ASSERT_NE(msg, nullptr);
+    ASSERT_EQ(bgpkt_msg_kind(msg), BGPKT_MSG_UPDATE);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
+    ASSERT_NE(reach, nullptr);
+    EXPECT_EQ(reach->afi, 25);
+    EXPECT_EQ(reach->safi, 70);
+    ASSERT_NE(reach->next_hop, nullptr);
+    EXPECT_EQ(reach->next_hop_len, 4u);
+    EXPECT_EQ(reach->next_hop[0], 0x0A);
+    EXPECT_EQ(reach->next_hop[3], 0x01);
+    EXPECT_EQ(reach->link_local_next_hop, nullptr);
+    ASSERT_NE(reach->evpn, nullptr);
+    ASSERT_EQ(reach->evpn_count, 5u);
+    EXPECT_EQ(reach->evpn_discarded, 1u);
+    routes = reach->evpn;
+
+    EXPECT_EQ(routes[0].type, 1);
+    ExpectRd(routes[0].u.ead.rd, 0,
+             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+    EXPECT_EQ(memcmp(routes[0].u.ead.esi, esi1, 10), 0);
+    EXPECT_EQ(routes[0].u.ead.ethernet_tag, 100u);
+    EXPECT_EQ(routes[0].u.ead.label.label, 500u);
+    EXPECT_EQ(routes[0].u.ead.label.traffic_class, 0u);
+    EXPECT_NE(routes[0].u.ead.label.bottom_of_stack, 0);
+
+    EXPECT_EQ(routes[1].type, 2);
+    ExpectRd(routes[1].u.mac_ip.rd, 1,
+             (const uint8_t[6]){0xC0, 0x00, 0x02, 0x00, 0x00, 0x07});
+    EXPECT_EQ(routes[1].u.mac_ip.ethernet_tag, 200u);
+    EXPECT_EQ(memcmp(routes[1].u.mac_ip.esi, kZeroEsi, 10), 0);
+    const uint8_t mac[6] = {0x02, 0, 0, 0, 0, 0x01};
+    EXPECT_EQ(memcmp(routes[1].u.mac_ip.mac, mac, 6), 0);
+    EXPECT_EQ(routes[1].u.mac_ip.ip_len, 4);
+    const uint8_t ip[4] = {0xC0, 0x00, 0x02, 0x0A};
+    EXPECT_EQ(memcmp(routes[1].u.mac_ip.ip, ip, 4), 0);
+    EXPECT_EQ(routes[1].u.mac_ip.label1.label, 700u);
+    EXPECT_NE(routes[1].u.mac_ip.label1.bottom_of_stack, 0);
+    EXPECT_TRUE(routes[1].u.mac_ip.label2_present);
+    EXPECT_EQ(routes[1].u.mac_ip.label2.label, 800u);
+
+    EXPECT_EQ(routes[2].type, 3);
+    ExpectRd(routes[2].u.imet.rd, 0,
+             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+    EXPECT_EQ(routes[2].u.imet.ethernet_tag, 300u);
+    EXPECT_EQ(routes[2].u.imet.originator_ip_len, 4);
+    const uint8_t orig[4] = {0xC0, 0x00, 0x02, 0x01};
+    EXPECT_EQ(memcmp(routes[2].u.imet.originator_ip, orig, 4), 0);
+
+    EXPECT_EQ(routes[3].type, 5);
+    ExpectRd(routes[3].u.ip_prefix.rd, 0,
+             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+    EXPECT_EQ(routes[3].u.ip_prefix.ethernet_tag, 400u);
+    EXPECT_EQ(memcmp(routes[3].u.ip_prefix.esi, esi2, 10), 0);
+    EXPECT_EQ(routes[3].u.ip_prefix.prefix_is_v6, 0);
+    EXPECT_EQ(routes[3].u.ip_prefix.prefix_len, 24);
+    const uint8_t pfx[4] = {0xC6, 0x33, 0x64, 0x00};
+    EXPECT_EQ(memcmp(routes[3].u.ip_prefix.prefix_addr, pfx, 4), 0);
+    EXPECT_EQ(routes[3].u.ip_prefix.gateway_len, 4);
+    EXPECT_EQ(memcmp(routes[3].u.ip_prefix.gateway, orig, 4), 0);
+    EXPECT_EQ(routes[3].u.ip_prefix.label.label, 900u);
+
+    EXPECT_EQ(routes[4].type, 6);
+    ExpectRd(routes[4].u.smet.rd, 0,
+             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+    EXPECT_EQ(routes[4].u.smet.ethernet_tag, 500u);
+    EXPECT_EQ(routes[4].u.smet.source_ip_len, 4);
+    const uint8_t src[4] = {0xCB, 0x00, 0x71, 0x01};
+    EXPECT_EQ(memcmp(routes[4].u.smet.source_ip, src, 4), 0);
+    EXPECT_EQ(routes[4].u.smet.group_ip_len, 4);
+    const uint8_t grp[4] = {0xE0, 0x00, 0x00, 0x01};
+    EXPECT_EQ(memcmp(routes[4].u.smet.group_ip, grp, 4), 0);
+    EXPECT_EQ(routes[4].u.smet.originator_ip_len, 4);
+    EXPECT_EQ(memcmp(routes[4].u.smet.originator_ip, orig, 4), 0);
+    EXPECT_EQ(routes[4].u.smet.flags, 0x04);
+
+    /* Round-trip: the stored MP_REACH bytes re-encode verbatim,
+     * including the discarded unknown route. */
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpReachEvpn,
+                                   kUpdateMpReachEvpn +
+                                       sizeof(kUpdateMpReachEvpn)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Evpn, UnreachDecodes) {
+    const bgpkt_evpn_route *routes;
+    const uint8_t esi1[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    bgpkt_msg *msg = DecodeOk(kUpdateMpUnreachEvpn,
+                              sizeof(kUpdateMpUnreachEvpn));
+    ASSERT_NE(msg, nullptr);
+    const bgpkt_mp_unreach *unreach = bgpkt_update_mp_unreach(msg);
+    ASSERT_NE(unreach, nullptr);
+    EXPECT_EQ(unreach->afi, 25);
+    EXPECT_EQ(unreach->safi, 70);
+    ASSERT_NE(unreach->evpn, nullptr);
+    ASSERT_EQ(unreach->evpn_count, 2u);
+    EXPECT_EQ(unreach->evpn_discarded, 0u);
+    routes = unreach->evpn;
+
+    EXPECT_EQ(routes[0].type, 2);
+    ExpectRd(routes[0].u.mac_ip.rd, 0,
+             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+    EXPECT_EQ(routes[0].u.mac_ip.ethernet_tag, 200u);
+    EXPECT_EQ(memcmp(routes[0].u.mac_ip.esi, esi1, 10), 0);
+    const uint8_t mac[6] = {0x02, 0, 0, 0, 0, 0x02};
+    EXPECT_EQ(memcmp(routes[0].u.mac_ip.mac, mac, 6), 0);
+    EXPECT_EQ(routes[0].u.mac_ip.ip_len, 0);
+    EXPECT_EQ(routes[0].u.mac_ip.label1.label, 700u);
+    EXPECT_FALSE(routes[0].u.mac_ip.label2_present);
+
+    EXPECT_EQ(routes[1].type, 4);
+    ExpectRd(routes[1].u.es.rd, 0,
+             (const uint8_t[6]){0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64});
+    EXPECT_EQ(memcmp(routes[1].u.es.esi, esi1, 10), 0);
+    EXPECT_EQ(routes[1].u.es.originator_ip_len, 16);
+    const uint8_t orig6[16] = {0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01};
+    EXPECT_EQ(memcmp(routes[1].u.es.originator_ip, orig6, 16), 0);
+
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpUnreachEvpn,
+                                   kUpdateMpUnreachEvpn +
+                                       sizeof(kUpdateMpUnreachEvpn)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Evpn, ReachNhLen8Rejected) {
+    /* EVPN with an 8-byte next hop: not 4 or 16. The NH-len byte is
+     * at value offset 3; the MP_REACH value starts at 39. */
+    const std::vector<uint8_t> nh = {0x0A, 0, 0, 0x01, 0, 0, 0, 0};
+    std::vector<uint8_t> nlri = EvpnRouteWire(1, kRd0);
+    std::vector<uint8_t> attrs = Concat3(
+        Origin(), AsPath(),
+        Attr(0x80, 14, MpReachValue(25, 70, nh, nlri)));
+    DecodeFailsAt(MakeUpdate(attrs), BGPKT_ERR_BAD_ATTRIBUTE, 42);
+}
+
+TEST(Evpn, ReachType1ZeroEsi) {
+    std::vector<uint8_t> payload = kRd0;
+    payload.insert(payload.end(), kZeroEsi, kZeroEsi + 10);
+    payload.insert(payload.end(), {0, 0, 0, 100});
+    payload.insert(payload.end(), {0x00, 0x1F, 0x41});
+    DecodeFailsAt(EvpnReachUpdate(EvpnRouteWire(1, payload)),
+                  BGPKT_ERR_BAD_PREFIX, 48);
+}
+
+TEST(Evpn, ReachType2BadMacLen) {
+    /* Full-length type 2 payload (32 bytes) whose MAC length byte
+     * is 47, not 48. */
+    std::vector<uint8_t> payload = kRd0;
+    payload.insert(payload.end(), kZeroEsi, kZeroEsi + 10);
+    payload.insert(payload.end(), {0, 0, 0, 200, 47});
+    payload.insert(payload.end(), {0x02, 0, 0, 0, 0, 0x01});
+    payload.insert(payload.end(), {0});
+    payload.insert(payload.end(), {0x00, 0x2B, 0xC1});
+    DecodeFailsAt(EvpnReachUpdate(EvpnRouteWire(2, payload)),
+                  BGPKT_ERR_BAD_PREFIX, 48);
+}
+
+TEST(Evpn, ReachType5WrongLength) {
+    std::vector<uint8_t> payload = kRd0;
+    const uint8_t esi[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 0x0A};
+    payload.insert(payload.end(), esi, esi + 10);
+    payload.insert(payload.end(), {0, 0, 0, 100, 24});
+    payload.insert(payload.end(), {0xC6, 0x33, 0x64, 0x00});
+    payload.insert(payload.end(), {0xC0, 0x00, 0x02, 0x01});
+    payload.insert(payload.end(), {0x00, 0x38, 0x41});
+    payload.push_back(0); /* 35 bytes, not 34 */
+    DecodeFailsAt(EvpnReachUpdate(EvpnRouteWire(5, payload)),
+                  BGPKT_ERR_BAD_PREFIX, 48);
+}
+
+TEST(Evpn, ReachType6BadShape) {
+    std::vector<uint8_t> payload = kRd0;
+    payload.insert(payload.end(), {0, 0, 1, 0xF4});
+    payload.insert(payload.end(), {32, 0xCB, 0x00, 0x71, 0x01});
+    payload.insert(payload.end(), {0}); /* wildcard group */
+    payload.insert(payload.end(), {32, 0xC0, 0x00, 0x02, 0x01});
+    payload.insert(payload.end(), {0});
+    DecodeFailsAt(EvpnReachUpdate(EvpnRouteWire(6, payload)),
+                  BGPKT_ERR_BAD_PREFIX, 48);
+}
+
+TEST(Evpn, ReachTruncatedRoute) {
+    /* Route length byte claims 25 payload bytes; only 10 follow. */
+    std::vector<uint8_t> nlri = {1, 25};
+    nlri.insert(nlri.end(), 10, 0);
+    DecodeFailsAt(EvpnReachUpdate(nlri), BGPKT_ERR_TRUNCATED, 48);
+}
+
+TEST(Evpn, ReachMissingOrigin) {
+    /* MP_REACH with NLRI but no ORIGIN. The attribute block ends at
+     * offset 71 (9-byte AS_PATH + 39-byte MP_REACH after the 23-byte
+     * header). */
+    std::vector<uint8_t> payload = kRd0;
+    const uint8_t esi[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    payload.insert(payload.end(), esi, esi + 10);
+    payload.insert(payload.end(), {0, 0, 0, 100});
+    payload.insert(payload.end(), {0x00, 0x1F, 0x41});
+    std::vector<uint8_t> attrs = Concat(
+        AsPath(),
+        Attr(0x80, 14,
+             EvpnReachValue(EvpnRouteWire(1, payload))));
+    DecodeFailsAt(MakeUpdate(attrs), BGPKT_ERR_BAD_ATTRIBUTE, 71);
+}
+
+TEST(Evpn, ReachType6FlagsNotProfiled) {
+    /* RFC 9251 announcement flag profiles are not validated: a
+     * wildcard-source/wildcard-group route with flags 0xFF decodes. */
+    std::vector<uint8_t> payload = kRd0;
+    payload.insert(payload.end(), {0, 0, 1, 0xF4});
+    payload.insert(payload.end(), {0}); /* wildcard source */
+    payload.insert(payload.end(), {0}); /* wildcard group */
+    payload.insert(payload.end(), {32, 0xC0, 0x00, 0x02, 0x01});
+    payload.insert(payload.end(), {0xFF});
+    bgpkt_msg *msg =
+        DecodeOkVec(EvpnReachUpdate(EvpnRouteWire(6, payload)));
+    ASSERT_NE(msg, nullptr);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
+    ASSERT_NE(reach, nullptr);
+    ASSERT_EQ(reach->evpn_count, 1u);
+    EXPECT_EQ(reach->evpn[0].type, 6);
+    EXPECT_EQ(reach->evpn[0].u.smet.flags, 0xFF);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Evpn, SetReachEvpn) {
+    const uint8_t esi1[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const uint8_t esi2[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 0x0A};
+    const uint8_t zero_esi[10] = {0};
+    const uint8_t mac[6] = {0x02, 0, 0, 0, 0, 0x01};
+    const uint8_t ip[4] = {0xC0, 0x00, 0x02, 0x0A};
+    const uint8_t orig[4] = {0xC0, 0x00, 0x02, 0x01};
+    const uint8_t pfx[4] = {0xC6, 0x33, 0x64, 0x00};
+    const uint8_t src[4] = {0xCB, 0x00, 0x71, 0x01};
+    const uint8_t grp[4] = {0xE0, 0x00, 0x00, 0x01};
+    const bgpkt_rd rd0 = Rd(0, 0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64);
+    const bgpkt_rd rd1 = Rd(1, 0xC0, 0x00, 0x02, 0x00, 0x00, 0x07);
+    bgpkt_evpn_route routes[5];
+    routes[0] = EvpnType1(rd0, esi1, 100, 500);
+    routes[1] = EvpnType2(rd1, zero_esi, 200, mac, ip, 4, 700, 1, 800);
+    routes[2] = EvpnType3(rd0, 300, orig, 4);
+    routes[3] = EvpnType5(rd0, esi2, 400, pfx, 24, 0, orig, 4, 900);
+    routes[4] = EvpnType6(rd0, 500, src, 4, grp, 4, orig, 4, 0x04);
+    const uint8_t nh[4] = {0x0A, 0, 0, 0x01};
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    ASSERT_EQ(bgpkt_update_set_mp_reach_evpn(msg, nh, 4, routes, 5),
+              BGPKT_OK);
+    /* Encodes exactly like kUpdateMpReachEvpn minus the discarded
+     * unknown type 9 route (5 bytes at the end), except the three
+     * length fields, which shrink by 5: the message total, the
+     * path-attribute total, and the MP_REACH value length. */
+    std::vector<uint8_t> expected(kUpdateMpReachEvpn,
+                                  kUpdateMpReachEvpn +
+                                      sizeof(kUpdateMpReachEvpn) - 5);
+    expected[17] = 202; /* message total length */
+    expected[22] = 179; /* path attribute length */
+    expected[38] = 163; /* MP_REACH value length */
+    EXPECT_EQ(Encode(msg), expected);
+    /* Round-trips through decode with the same typed view. */
+    std::vector<uint8_t> wire = Encode(msg);
+    bgpkt_msg *msg2 = DecodeOkVec(wire);
+    ASSERT_NE(msg2, nullptr);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg2);
+    ASSERT_NE(reach, nullptr);
+    EXPECT_EQ(reach->evpn_count, 5u);
+    EXPECT_EQ(reach->evpn_discarded, 0u);
+    EXPECT_EQ(reach->evpn[4].u.smet.flags, 0x04);
+    bgpkt_msg_free(msg);
+    bgpkt_msg_free(msg2);
+}
+
+TEST(Evpn, SetUnreachEvpn) {
+    const uint8_t esi1[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const uint8_t mac[6] = {0x02, 0, 0, 0, 0, 0x02};
+    const uint8_t orig6[16] = {0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01};
+    const bgpkt_rd rd0 = Rd(0, 0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64);
+    bgpkt_evpn_route routes[2];
+    routes[0] = EvpnType2(rd0, esi1, 200, mac, NULL, 0, 700, 0, 0);
+    routes[1] = EvpnType4(rd0, esi1, orig6, 16);
+    bgpkt_msg *msg = nullptr;
+    ASSERT_EQ(bgpkt_msg_new_update(nullptr, &msg), BGPKT_OK);
+    ASSERT_NE(msg, nullptr);
+    ASSERT_EQ(bgpkt_update_set_mp_unreach_evpn(msg, routes, 2),
+              BGPKT_OK);
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpUnreachEvpn,
+                                   kUpdateMpUnreachEvpn +
+                                       sizeof(kUpdateMpUnreachEvpn)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Evpn, SetReachDuplicate) {
+    const uint8_t esi1[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const bgpkt_rd rd0 = Rd(0, 0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64);
+    const uint8_t nh[4] = {0x0A, 0, 0, 0x01};
+    bgpkt_evpn_route r = EvpnType1(rd0, esi1, 100, 500);
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    ASSERT_EQ(bgpkt_update_set_mp_reach_evpn(msg, nh, 4, &r, 1),
+              BGPKT_OK);
+    EXPECT_EQ(bgpkt_update_set_mp_reach_evpn(msg, nh, 4, &r, 1),
+              BGPKT_ERR_DUPLICATE_ATTRIBUTE);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Evpn, SetReachBadRoutes) {
+    const uint8_t esi1[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const uint8_t zero_esi[10] = {0};
+    const uint8_t mac[6] = {0x02, 0, 0, 0, 0, 0x01};
+    const uint8_t orig[4] = {0xC0, 0x00, 0x02, 0x01};
+    const uint8_t pfx[4] = {0xC6, 0x33, 0x64, 0x00};
+    const uint8_t src[4] = {0xCB, 0x00, 0x71, 0x01};
+    const uint8_t gw16[16] = {0xC0, 0x00, 0x02, 0x01};
+    const bgpkt_rd rd0 = Rd(0, 0xFD, 0xE9, 0x00, 0x00, 0x00, 0x64);
+    const uint8_t nh[4] = {0x0A, 0, 0, 0x01};
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+
+    bgpkt_evpn_route bad;
+    memset(&bad, 0, sizeof(bad));
+    bad.type = 9;
+    EXPECT_EQ(bgpkt_update_set_mp_reach_evpn(msg, nh, 4, &bad, 1),
+              BGPKT_ERR_INVALID);
+
+    bad = EvpnType1(rd0, zero_esi, 100, 500);
+    EXPECT_EQ(bgpkt_update_set_mp_reach_evpn(msg, nh, 4, &bad, 1),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+
+    bad = EvpnType2(rd0, esi1, 200, mac, NULL, 8, 700, 0, 0);
+    EXPECT_EQ(bgpkt_update_set_mp_reach_evpn(msg, nh, 4, &bad, 1),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+
+    bad = EvpnType5(rd0, esi1, 400, pfx, 24, 0, gw16, 16, 900);
+    EXPECT_EQ(bgpkt_update_set_mp_reach_evpn(msg, nh, 4, &bad, 1),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+
+    bad = EvpnType6(rd0, 500, src, 4, NULL, 0, orig, 4, 0);
+    EXPECT_EQ(bgpkt_update_set_mp_reach_evpn(msg, nh, 4, &bad, 1),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+
+    const uint8_t nh8[8] = {0x0A, 0, 0, 0x01};
+    bad = EvpnType1(rd0, esi1, 100, 500);
+    EXPECT_EQ(bgpkt_update_set_mp_reach_evpn(msg, nh8, 8, &bad, 1),
+              BGPKT_ERR_INVALID);
+
+    const uint8_t zero_nh[4] = {0};
+    EXPECT_EQ(bgpkt_update_set_mp_reach_evpn(msg, zero_nh, 4, &bad, 1),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Evpn, SetReachRawRejectsEvpn) {
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    const uint8_t nh[4] = {0x0A, 0, 0, 0x01};
+    const uint8_t nlri[2] = {1, 0};
+    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 25, 70, nh, 4, nlri,
+                                            sizeof(nlri)),
+              BGPKT_ERR_INVALID);
+    EXPECT_EQ(bgpkt_update_set_mp_unreach_raw(msg, 25, 70, nlri,
+                                              sizeof(nlri)),
+              BGPKT_ERR_INVALID);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Evpn, SetReachEmptyIsEndOfRib) {
+    bgpkt_msg *msg = nullptr;
+    ASSERT_EQ(bgpkt_msg_new_update(nullptr, &msg), BGPKT_OK);
+    ASSERT_NE(msg, nullptr);
+    const uint8_t nh[4] = {0x0A, 0, 0, 0x01};
+    ASSERT_EQ(bgpkt_update_set_mp_reach_evpn(msg, nh, 4, NULL, 0),
+              BGPKT_OK);
+    bgpkt_msg *msg2 = DecodeOkVec(Encode(msg));
+    ASSERT_NE(msg2, nullptr);
+    EXPECT_NE(bgpkt_update_mp_reach(msg2), nullptr);
+    bgpkt_msg_free(msg);
     bgpkt_msg_free(msg2);
 }

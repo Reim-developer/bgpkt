@@ -66,10 +66,31 @@ bgpkt_error bgpkt_update_set_mp_reach_vpn6(
     const uint8_t *link_local_next_hop,
     const bgpkt_vpn6_nlri *entries, size_t count);
 
+/* Set MP_REACH_NLRI for EVPN (AFI 25, SAFI 70, RFC 7432): the next
+ * hop is a 4-byte IPv4 or 16-byte IPv6 address, given by next_hop
+ * and next_hop_len. Each route is one of types 1-6 with its typed
+ * payload (see bgpkt_evpn_route); an unknown type fails with
+ * BGPKT_ERR_INVALID. An empty route list is the End-of-RIB marker.
+ * Same duplicate error as bgpkt_update_set_mp_reach; an all-zero
+ * next hop or an invalid route fails with BGPKT_ERR_BAD_ATTRIBUTE.
+ * Announcement flag profiles (RFC 9251 section 9.7) are not
+ * validated. */
+bgpkt_error bgpkt_update_set_mp_reach_evpn(bgpkt_msg *msg,
+                                           const uint8_t *next_hop,
+                                           size_t next_hop_len,
+                                           const bgpkt_evpn_route *routes,
+                                           size_t count);
+
+/* Set MP_UNREACH_NLRI for EVPN (AFI 25, SAFI 70). Same errors as
+ * bgpkt_update_set_mp_reach_evpn, minus the next-hop rules. */
+bgpkt_error bgpkt_update_set_mp_unreach_evpn(bgpkt_msg *msg,
+                                             const bgpkt_evpn_route *routes,
+                                             size_t count);
+
 /* Set MP_REACH_NLRI for any other AFI/SAFI as raw NLRI bytes: the
  * NLRI is stored verbatim and never interpreted. next_hop_len is at
- * most 32. (1, 1), (2, 1), (1, 128) and (2, 128) are rejected: use
- * the typed setters. Same duplicate error as above. */
+ * most 32. (1, 1), (2, 1), (1, 128), (2, 128) and (25, 70) are
+ * rejected: use the typed setters. Same duplicate error as above. */
 bgpkt_error bgpkt_update_set_mp_reach_raw(bgpkt_msg *msg, uint16_t afi,
                                           uint8_t safi,
                                           const uint8_t *next_hop,
@@ -103,8 +124,8 @@ bgpkt_error bgpkt_update_set_mp_unreach_vpn6(bgpkt_msg *msg,
                                              size_t count);
 
 /* Set MP_UNREACH_NLRI for any other AFI/SAFI as raw NLRI bytes.
- * (1, 1), (2, 1), (1, 128) and (2, 128) are rejected: use the
- * typed setters. */
+ * (1, 1), (2, 1), (1, 128), (2, 128) and (25, 70) are rejected: use
+ * the typed setters. */
 bgpkt_error bgpkt_update_set_mp_unreach_raw(bgpkt_msg *msg, uint16_t afi,
                                             uint8_t safi,
                                             const uint8_t *nlri,

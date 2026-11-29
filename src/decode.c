@@ -230,9 +230,10 @@ struct vpn_scratch {
     uint8_t prefix_len;
 };
 
-/* Decode one 3-byte MPLS label-stack entry: label[20] | TC[3] | S[1]. */
-static void vpn_label_from_wire(const uint8_t *p,
-                                bgpkt_mpls_label *out) {
+/* Decode one 3-byte MPLS label entry: label[20] | TC[3] | S[1].
+ * Shared by the VPN label stack and the EVPN single labels. */
+static void mpls_label_from_wire(const uint8_t *p,
+                                 bgpkt_mpls_label *out) {
     uint32_t raw =
         ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
     out->label = (raw >> 4) & 0xFFFFFu;
@@ -281,7 +282,7 @@ static bgpkt_error vpn_parse_label_stack(const uint8_t *v, size_t *pos,
                         "VPN NLRI label stack exceeds %u entries",
                         BGPKT_VPN_MAX_LABELS);
         }
-        vpn_label_from_wire(v + *pos, &entry);
+        mpls_label_from_wire(v + *pos, &entry);
         labels[count] = entry;
         count++;
         *pos += 3;
@@ -415,6 +416,448 @@ static bgpkt_error vpn_parse_nlri(const uint8_t *v, size_t *pos,
     return BGPKT_OK;
 }
 
+/* --- EVPN NLRI (AFI 25, SAFI 70, RFC 7432 / RFC 9136 / RFC 9251) --- */
+
+/* Read a Route Distinguisher from p: type(2) + value(6). */
+static void evpn_rd_from_wire(const uint8_t *p, bgpkt_rd *out) {
+    out->type = bgpkt_rd_u16(p);
+    memcpy(out->value, p + 2, 6);
+}
+
+/* Nonzero when all 10 ESI bytes are zero. */
+static int evpn_esi_is_zero(const uint8_t *esi) {
+    size_t i;
+    for (i = 0; i < 10; i++) {
+        if (esi[i] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Type 1: RD(8) | ESI(10) | Tag(4) | Label(3) = 25 bytes. */
+static bgpkt_error evpn_parse_type1(const uint8_t *p, size_t len,
+                                    bgpkt_evpn_route *route,
+                                    size_t off_base,
+                                    bgpkt_decode_error *err) {
+    if (len != 25) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 1 payload length %u (expected 25)",
+                    (unsigned)len);
+    }
+    route->type = 1;
+    evpn_rd_from_wire(p, &route->u.ead.rd);
+    memcpy(route->u.ead.esi, p + 8, 10);
+    if (evpn_esi_is_zero(route->u.ead.esi)) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 1 EAD route with all-zero ESI");
+    }
+    route->u.ead.ethernet_tag = bgpkt_rd_u32(p + 18);
+    mpls_label_from_wire(p + 22, &route->u.ead.label);
+    return BGPKT_OK;
+}
+
+/* Type 2: RD(8) | ESI(10) | Tag(4) | MAC Len(1) | MAC(6) |
+ * IP Len(1) | IP(0/4/16) | Label1(3) | [Label2(3)]. */
+static bgpkt_error evpn_parse_type2(const uint8_t *p, size_t len,
+                                    bgpkt_evpn_route *route,
+                                    size_t off_base,
+                                    bgpkt_decode_error *err) {
+    size_t ip_bytes;
+    size_t label1_start;
+    size_t label2_start;
+    if (len < 25) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 2 payload length %u (need at least 25)",
+                    (unsigned)len);
+    }
+    if (p[22] != 48) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 2 MAC Addr Length %u (expected 48)",
+                    p[22]);
+    }
+    if (len < 30) {
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base,
+                    "EVPN Type 2 truncated before IP Addr Length "
+                    "byte");
+    }
+    switch (p[29]) {
+    case 0:
+        ip_bytes = 0;
+        break;
+    case 32:
+        ip_bytes = 4;
+        break;
+    case 128:
+        ip_bytes = 16;
+        break;
+    default:
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 2 IP Addr Length %u bits (expected 0, "
+                    "32, 128)",
+                    p[29]);
+    }
+    if (len < 30 + ip_bytes + 3) {
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base,
+                    "EVPN Type 2 truncated before Label1");
+    }
+    route->type = 2;
+    evpn_rd_from_wire(p, &route->u.mac_ip.rd);
+    memcpy(route->u.mac_ip.esi, p + 8, 10);
+    route->u.mac_ip.ethernet_tag = bgpkt_rd_u32(p + 18);
+    memcpy(route->u.mac_ip.mac, p + 23, 6);
+    route->u.mac_ip.ip_len = (uint8_t)ip_bytes;
+    memset(route->u.mac_ip.ip, 0, sizeof(route->u.mac_ip.ip));
+    if (ip_bytes > 0) {
+        memcpy(route->u.mac_ip.ip, p + 30, ip_bytes);
+    }
+    label1_start = 30 + ip_bytes;
+    mpls_label_from_wire(p + label1_start, &route->u.mac_ip.label1);
+    label2_start = label1_start + 3;
+    route->u.mac_ip.label2_present = 0;
+    if (len - label2_start == 3) {
+        mpls_label_from_wire(p + label2_start,
+                             &route->u.mac_ip.label2);
+        route->u.mac_ip.label2_present = 1;
+    } else if (len - label2_start != 0) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 2 trailing bytes %u (expected 0 or 3 "
+                    "for optional Label2)",
+                    (unsigned)(len - label2_start));
+    }
+    return BGPKT_OK;
+}
+
+/* Type 3: RD(8) | Tag(4) | IP Len(1) | Originator IP(4/16). */
+static bgpkt_error evpn_parse_type3(const uint8_t *p, size_t len,
+                                    bgpkt_evpn_route *route,
+                                    size_t off_base,
+                                    bgpkt_decode_error *err) {
+    size_t ip_bytes;
+    if (len < 13) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 3 payload length %u (need at least 13)",
+                    (unsigned)len);
+    }
+    switch (p[12]) {
+    case 32:
+        ip_bytes = 4;
+        break;
+    case 128:
+        ip_bytes = 16;
+        break;
+    default:
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 3 IP Addr Length %u bits (expected 32 "
+                    "or 128)",
+                    p[12]);
+    }
+    if (len != 13 + ip_bytes) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 3 payload length %u (expected %u)",
+                    (unsigned)len, (unsigned)(13 + ip_bytes));
+    }
+    route->type = 3;
+    evpn_rd_from_wire(p, &route->u.imet.rd);
+    route->u.imet.ethernet_tag = bgpkt_rd_u32(p + 8);
+    route->u.imet.originator_ip_len = (uint8_t)ip_bytes;
+    memset(route->u.imet.originator_ip, 0,
+           sizeof(route->u.imet.originator_ip));
+    memcpy(route->u.imet.originator_ip, p + 13, ip_bytes);
+    return BGPKT_OK;
+}
+
+/* Type 4: RD(8) | ESI(10) | IP Len(1) | Originator IP(4/16). */
+static bgpkt_error evpn_parse_type4(const uint8_t *p, size_t len,
+                                    bgpkt_evpn_route *route,
+                                    size_t off_base,
+                                    bgpkt_decode_error *err) {
+    size_t ip_bytes;
+    if (len < 19) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 4 payload length %u (need at least 19)",
+                    (unsigned)len);
+    }
+    switch (p[18]) {
+    case 32:
+        ip_bytes = 4;
+        break;
+    case 128:
+        ip_bytes = 16;
+        break;
+    default:
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 4 IP Addr Length %u bits (expected 32 "
+                    "or 128)",
+                    p[18]);
+    }
+    if (len != 19 + ip_bytes) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 4 payload length %u (expected %u)",
+                    (unsigned)len, (unsigned)(19 + ip_bytes));
+    }
+    route->type = 4;
+    evpn_rd_from_wire(p, &route->u.es.rd);
+    memcpy(route->u.es.esi, p + 8, 10);
+    if (evpn_esi_is_zero(route->u.es.esi)) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 4 ES route with all-zero ESI");
+    }
+    route->u.es.originator_ip_len = (uint8_t)ip_bytes;
+    memset(route->u.es.originator_ip, 0,
+           sizeof(route->u.es.originator_ip));
+    memcpy(route->u.es.originator_ip, p + 19, ip_bytes);
+    return BGPKT_OK;
+}
+
+/* Type 5: RD(8) | ESI(10) | Tag(4) | Prefix Len(1) | Prefix(4/16) |
+ * Gateway(4/16) | Label(3): 34 bytes for IPv4, 58 for IPv6. */
+static bgpkt_error evpn_parse_type5(const uint8_t *p, size_t len,
+                                    bgpkt_evpn_route *route,
+                                    size_t off_base,
+                                    bgpkt_decode_error *err) {
+    int is_v6;
+    uint8_t prefix_len;
+    size_t prefix_bytes;
+    size_t gateway_start;
+    size_t label_start;
+    if (len != 34 && len != 58) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 5 payload length %u (expected 34 or "
+                    "58)",
+                    (unsigned)len);
+    }
+    is_v6 = len == 58;
+    prefix_len = p[22];
+    if ((!is_v6 && prefix_len > 32) || (is_v6 && prefix_len > 128)) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 5 prefix length %u exceeds %u",
+                    prefix_len, is_v6 ? 128 : 32);
+    }
+    prefix_bytes = is_v6 ? 16 : 4;
+    route->type = 5;
+    evpn_rd_from_wire(p, &route->u.ip_prefix.rd);
+    memcpy(route->u.ip_prefix.esi, p + 8, 10);
+    route->u.ip_prefix.ethernet_tag = bgpkt_rd_u32(p + 18);
+    route->u.ip_prefix.prefix_is_v6 = is_v6;
+    route->u.ip_prefix.prefix_len = prefix_len;
+    memset(route->u.ip_prefix.prefix_addr, 0,
+           sizeof(route->u.ip_prefix.prefix_addr));
+    memcpy(route->u.ip_prefix.prefix_addr, p + 23, prefix_bytes);
+    /* Trailing prefix bits are rejected (the oracle masks). */
+    if (is_v6) {
+        bgpkt_prefix6 prefix6;
+        memcpy(prefix6.addr, route->u.ip_prefix.prefix_addr, 16);
+        prefix6.len = prefix_len;
+        if (bgpkt_prefix6_validate(&prefix6) != BGPKT_OK) {
+            return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                        "EVPN Type 5 prefix has nonzero trailing "
+                        "bits");
+        }
+    } else {
+        bgpkt_prefix prefix;
+        memcpy(prefix.addr, route->u.ip_prefix.prefix_addr, 4);
+        prefix.len = prefix_len;
+        if (bgpkt_prefix_validate(&prefix) != BGPKT_OK) {
+            return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                        "EVPN Type 5 prefix has nonzero trailing "
+                        "bits");
+        }
+    }
+    gateway_start = 23 + prefix_bytes;
+    route->u.ip_prefix.gateway_len = (uint8_t)prefix_bytes;
+    memset(route->u.ip_prefix.gateway, 0,
+           sizeof(route->u.ip_prefix.gateway));
+    memcpy(route->u.ip_prefix.gateway, p + gateway_start, prefix_bytes);
+    label_start = gateway_start + prefix_bytes;
+    mpls_label_from_wire(p + label_start, &route->u.ip_prefix.label);
+    return BGPKT_OK;
+}
+
+/* Parse one SMET address at *pos within [pos, end): a length byte
+ * (0 = wildcard when wildcard is allowed, 32, 128) plus the address
+ * bytes. Returns the address length (0, 4 or 16). */
+static bgpkt_error evpn_parse_smet_addr(const uint8_t *p, size_t *pos,
+                                        size_t end, int wildcard,
+                                        uint8_t *addr_out,
+                                        uint8_t *len_out,
+                                        size_t off_base,
+                                        bgpkt_decode_error *err) {
+    uint8_t bits;
+    size_t nbytes;
+    if (*pos >= end) {
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base + *pos,
+                    "EVPN Type 6 truncated before address length");
+    }
+    bits = p[*pos];
+    if (bits == 0 && wildcard) {
+        *len_out = 0;
+        memset(addr_out, 0, 16);
+        (*pos)++;
+        return BGPKT_OK;
+    }
+    switch (bits) {
+    case 32:
+        nbytes = 4;
+        break;
+    case 128:
+        nbytes = 16;
+        break;
+    default:
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + *pos,
+                    "EVPN Type 6 invalid address length %u", bits);
+    }
+    if (*pos + 1 + nbytes > end) {
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base + *pos,
+                    "EVPN Type 6 truncated inside address");
+    }
+    *len_out = (uint8_t)nbytes;
+    memset(addr_out, 0, 16);
+    memcpy(addr_out, p + *pos + 1, nbytes);
+    *pos += 1 + nbytes;
+    return BGPKT_OK;
+}
+
+/* Type 6: RD(8) | Tag(4) | Source | Group | Originator | Flags(1).
+ * Each address is a length byte (0 = wildcard for source/group,
+ * 32, 128) plus the address bytes. */
+static bgpkt_error evpn_parse_type6(const uint8_t *p, size_t len,
+                                    bgpkt_evpn_route *route,
+                                    size_t off_base,
+                                    bgpkt_decode_error *err) {
+    size_t pos;
+    bgpkt_error rc;
+    if (len < 13) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 6 payload length %u (need at least 13)",
+                    (unsigned)len);
+    }
+    route->type = 6;
+    evpn_rd_from_wire(p, &route->u.smet.rd);
+    route->u.smet.ethernet_tag = bgpkt_rd_u32(p + 8);
+    pos = 12;
+    rc = evpn_parse_smet_addr(p, &pos, len, 1,
+                              route->u.smet.source_ip,
+                              &route->u.smet.source_ip_len, off_base,
+                              err);
+    if (rc != BGPKT_OK) {
+        return rc;
+    }
+    rc = evpn_parse_smet_addr(p, &pos, len, 1,
+                              route->u.smet.group_ip,
+                              &route->u.smet.group_ip_len, off_base,
+                              err);
+    if (rc != BGPKT_OK) {
+        return rc;
+    }
+    rc = evpn_parse_smet_addr(p, &pos, len, 0,
+                              route->u.smet.originator_ip,
+                              &route->u.smet.originator_ip_len, off_base,
+                              err);
+    if (rc != BGPKT_OK) {
+        return rc;
+    }
+    if (pos + 1 != len) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 6 requires exactly one Flags octet "
+                    "after its key");
+    }
+    route->u.smet.flags = p[pos];
+    /* Shape rule (RFC 9251): a wildcard group with a non-wildcard
+     * source is invalid; source and group must be the same family
+     * when both are present. Announcement flag profiles (RFC 9251
+     * section 9.7) are not validated. */
+    if (route->u.smet.source_ip_len != 0 &&
+        route->u.smet.group_ip_len == 0) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 6 source present with wildcard group");
+    }
+    if (route->u.smet.source_ip_len != 0 &&
+        route->u.smet.group_ip_len != 0 &&
+        route->u.smet.source_ip_len !=
+            route->u.smet.group_ip_len) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base,
+                    "EVPN Type 6 source and group families disagree");
+    }
+    return BGPKT_OK;
+}
+
+/* Parse the EVPN NLRI section at v[nlri_start..vlen) into the
+ * message. Each route is framed as type(1) | length(1) | payload.
+ * Unknown route types are discarded per RFC 7606 section 5.4
+ * (counted in the view's evpn_discarded); truncation or a malformed
+ * recognized type still errors. */
+static bgpkt_error evpn_parse_nlri(bgpkt_msg *msg, int reach,
+                                   const uint8_t *v, size_t nlri_start,
+                                   size_t vlen, size_t value_off,
+                                   bgpkt_decode_error *err) {
+    size_t pos = nlri_start;
+    while (pos < vlen) {
+        uint8_t route_type;
+        size_t route_len;
+        size_t route_start;
+        bgpkt_evpn_route route;
+        bgpkt_error rc;
+        if (pos + 2 > vlen) {
+            return fail(err, BGPKT_ERR_TRUNCATED, value_off + pos,
+                        "EVPN NLRI truncated: need route-type + "
+                        "length bytes");
+        }
+        route_type = v[pos];
+        route_len = v[pos + 1];
+        if (pos + 2 + route_len > vlen) {
+            return fail(err, BGPKT_ERR_TRUNCATED, value_off + pos,
+                        "EVPN NLRI truncated: route type %u claims "
+                        "length %u",
+                        route_type, (unsigned)route_len);
+        }
+        route_start = pos;
+        memset(&route, 0, sizeof(route));
+        switch (route_type) {
+        case 1:
+            rc = evpn_parse_type1(v + pos + 2, route_len, &route,
+                                  value_off + route_start, err);
+            break;
+        case 2:
+            rc = evpn_parse_type2(v + pos + 2, route_len, &route,
+                                  value_off + route_start, err);
+            break;
+        case 3:
+            rc = evpn_parse_type3(v + pos + 2, route_len, &route,
+                                  value_off + route_start, err);
+            break;
+        case 4:
+            rc = evpn_parse_type4(v + pos + 2, route_len, &route,
+                                  value_off + route_start, err);
+            break;
+        case 5:
+            rc = evpn_parse_type5(v + pos + 2, route_len, &route,
+                                  value_off + route_start, err);
+            break;
+        case 6:
+            rc = evpn_parse_type6(v + pos + 2, route_len, &route,
+                                  value_off + route_start, err);
+            break;
+        default:
+            /* RFC 7606 section 5.4: discard an unrecognized typed
+             * NLRI. The bytes stay in the message and re-encode
+             * verbatim; only the typed view drops the route. */
+            bgpkt_msg_count_mp_evpn_discarded(msg, reach);
+            pos += 2 + route_len;
+            continue;
+        }
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+        rc = bgpkt_msg_add_mp_evpn(msg, reach, &route);
+        if (rc != BGPKT_OK) {
+            return fail(err, rc, value_off, "out of memory");
+        }
+        pos += 2 + route_len;
+    }
+    return BGPKT_OK;
+}
+
 /* Validate one MP_REACH_NLRI value (RFC 4760 section 3) and record
  * the typed view in the message. value_off is the offset of the
  * value bytes in the input. */
@@ -475,7 +918,7 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
                             (unsigned)nh_len);
             }
         }
-    } else {
+    } else if (family == BGPKT_MP_VPN) {
         /* VPN next hop (same as the oracle): 12 bytes (zero RD +
          * IPv4), 24 bytes (zero RD + IPv6 global), or 48 bytes
          * (zero RD + IPv6 global + zero RD + IPv6 link-local).
@@ -491,6 +934,14 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
             return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 4,
                         "MP_REACH_NLRI VPN next-hop Route "
                         "Distinguisher must be zero");
+        }
+    } else {
+        /* EVPN next hop (same as the oracle): 4 or 16 bytes. */
+        if (nh_len != 4 && nh_len != 16) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 3,
+                        "MP_REACH_NLRI EVPN next-hop length %u is not "
+                        "4 or 16",
+                        (unsigned)nh_len);
         }
     }
     /* The next-hop rules are the same as for the NEXT_HOP attribute
@@ -514,6 +965,10 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
     rc = bgpkt_msg_set_mp_header(msg, 1, afi, safi, v + 4, nh_len);
     if (rc != BGPKT_OK) {
         return fail(err, rc, value_off, "out of memory");
+    }
+    if (family == BGPKT_MP_EVPN) {
+        return evpn_parse_nlri(msg, 1, v, nlri_start, vlen, value_off,
+                               err);
     }
     pos = nlri_start;
     while (pos < vlen) {
@@ -602,6 +1057,9 @@ static bgpkt_error decode_mp_unreach(bgpkt_msg *msg, const uint8_t *v,
     rc = bgpkt_msg_set_mp_header(msg, 0, afi, safi, NULL, 0);
     if (rc != BGPKT_OK) {
         return fail(err, rc, value_off, "out of memory");
+    }
+    if (family == BGPKT_MP_EVPN) {
+        return evpn_parse_nlri(msg, 0, v, 3, vlen, value_off, err);
     }
     pos = 3;
     while (pos < vlen) {
