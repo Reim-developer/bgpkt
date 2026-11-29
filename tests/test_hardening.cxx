@@ -530,3 +530,113 @@ TEST(Hardening, OpenCapabilityFailureOnExistingParam) {
         bgpkt_msg_free(msg);
     }
 }
+
+/* BUG E: bgpkt_update_set_as_path and bgpkt_update_set_aggregator
+ * recorded the AS size (as4) BEFORE their fallible steps, so a
+ * failed setter leaked the size: a later setter with the opposite
+ * size failed where it should have succeeded. The code's own
+ * comment says "a failed setter must not change the message" --
+ * the allocation-failure path violated it. */
+namespace {
+
+int CountSetAsPathAllocs() {
+    FailState state;
+    state.fail_at = -1;
+    state.count = 0;
+    bgpkt_allocator alloc = FailAllocator(&state);
+    bgpkt_msg *msg = nullptr;
+    EXPECT_EQ(bgpkt_msg_new_update(&alloc, &msg), BGPKT_OK);
+    if (msg == nullptr) {
+        return 0;
+    }
+    int base = state.count;
+    AsSegment seg = MakeSegment(1);
+    EXPECT_EQ(bgpkt_update_set_as_path(msg, &seg.seg, 1, 1), BGPKT_OK);
+    int n = state.count - base;
+    bgpkt_msg_free(msg);
+    return n;
+}
+
+int CountSetAggregatorAllocs() {
+    FailState state;
+    state.fail_at = -1;
+    state.count = 0;
+    bgpkt_allocator alloc = FailAllocator(&state);
+    bgpkt_msg *msg = nullptr;
+    EXPECT_EQ(bgpkt_msg_new_update(&alloc, &msg), BGPKT_OK);
+    if (msg == nullptr) {
+        return 0;
+    }
+    int base = state.count;
+    const uint8_t nh[4] = {192, 0, 2, 1};
+    EXPECT_EQ(bgpkt_update_set_aggregator(msg, 131072, nh, 1),
+              BGPKT_OK);
+    int n = state.count - base;
+    bgpkt_msg_free(msg);
+    return n;
+}
+
+}  // namespace
+
+TEST(Hardening, FailedAsPathDoesNotLeakAs4) {
+    int n = CountSetAsPathAllocs();
+    ASSERT_GT(n, 0);
+    for (int k = 0; k < n; k++) {
+        FailState state;
+        state.fail_at = -1;
+        state.count = 0;
+        bgpkt_allocator alloc = FailAllocator(&state);
+        bgpkt_msg *msg = nullptr;
+        ASSERT_EQ(bgpkt_msg_new_update(&alloc, &msg), BGPKT_OK);
+        ASSERT_NE(msg, nullptr);
+        int base = state.count;
+        state.fail_at = base + k;
+        AsSegment seg = MakeSegment(1);
+        bgpkt_error rc =
+            bgpkt_update_set_as_path(msg, &seg.seg, 1, 1);
+        state.fail_at = -1;
+        ASSERT_EQ(rc, BGPKT_ERR_NOSPACE) << "k=" << k;
+        EXPECT_EQ(bgpkt_update_as_path(msg), nullptr) << "k=" << k;
+        EXPECT_EQ(bgpkt_update_attr_count(msg), 0u) << "k=" << k;
+        /* The AS size was not recorded: an aggregator with the
+         * opposite size succeeds. */
+        const uint8_t nh[4] = {192, 0, 2, 1};
+        EXPECT_EQ(bgpkt_update_set_aggregator(msg, 65001, nh, 0),
+                  BGPKT_OK)
+            << "k=" << k;
+        bgpkt_msg_free(msg);
+    }
+}
+
+TEST(Hardening, FailedAggregatorDoesNotLeakAs4) {
+    int n = CountSetAggregatorAllocs();
+    ASSERT_GT(n, 0);
+    for (int k = 0; k < n; k++) {
+        FailState state;
+        state.fail_at = -1;
+        state.count = 0;
+        bgpkt_allocator alloc = FailAllocator(&state);
+        bgpkt_msg *msg = nullptr;
+        ASSERT_EQ(bgpkt_msg_new_update(&alloc, &msg), BGPKT_OK);
+        ASSERT_NE(msg, nullptr);
+        int base = state.count;
+        state.fail_at = base + k;
+        const uint8_t nh[4] = {192, 0, 2, 1};
+        bgpkt_error rc =
+            bgpkt_update_set_aggregator(msg, 131072, nh, 1);
+        state.fail_at = -1;
+        ASSERT_EQ(rc, BGPKT_ERR_NOSPACE) << "k=" << k;
+        uint32_t as = 0;
+        uint8_t addr[4];
+        EXPECT_EQ(bgpkt_update_aggregator(msg, &as, addr), 0)
+            << "k=" << k;
+        EXPECT_EQ(bgpkt_update_attr_count(msg), 0u) << "k=" << k;
+        /* The AS size was not recorded: an AS_PATH with the
+         * opposite size succeeds. */
+        AsSegment seg = MakeSegment(1);
+        EXPECT_EQ(bgpkt_update_set_as_path(msg, &seg.seg, 1, 0),
+                  BGPKT_OK)
+            << "k=" << k;
+        bgpkt_msg_free(msg);
+    }
+}

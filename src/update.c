@@ -259,7 +259,10 @@ bgpkt_error bgpkt_update_set_as_path(bgpkt_msg *msg,
         total += 2 + segments[i].count * (as4 ? 4u : 2u);
     }
     /* Record the AS size only after validation: a failed setter
-     * must not change the message. */
+     * must not change the message. Save the previous size so the
+     * failure paths below can restore it. */
+    int old_as4 = msg->as4;
+    int old_as4_known = msg->as4_known;
     rc = update_check_as4(msg, as4);
     if (rc != BGPKT_OK) {
         return rc;
@@ -268,7 +271,8 @@ bgpkt_error bgpkt_update_set_as_path(bgpkt_msg *msg,
     if (total > 0) {
         value = (uint8_t *)bgpkt_alloc(&msg->alloc, total);
         if (value == NULL) {
-            return BGPKT_ERR_NOSPACE;
+            rc = BGPKT_ERR_NOSPACE;
+            goto fail_as4;
         }
     }
     width = as4 ? 4u : 2u;
@@ -289,7 +293,7 @@ bgpkt_error bgpkt_update_set_as_path(bgpkt_msg *msg,
     rc = bgpkt_msg_set_as_path_segments(msg, segments, count);
     if (rc != BGPKT_OK) {
         bgpkt_free(&msg->alloc, value);
-        return rc;
+        goto fail_as4;
     }
     rc = bgpkt_msg_add_attr(msg, bgpkt_attr_flags_for_len(0x40, total),
                             2, value, total);
@@ -297,9 +301,14 @@ bgpkt_error bgpkt_update_set_as_path(bgpkt_msg *msg,
     if (rc != BGPKT_OK) {
         /* Roll the segment view back: the attribute did not land. */
         bgpkt_msg_free_segments(msg);
-        return rc;
+        goto fail_as4;
     }
     return BGPKT_OK;
+
+fail_as4:
+    msg->as4 = old_as4;
+    msg->as4_known = old_as4_known;
+    return rc;
 }
 
 bgpkt_error bgpkt_update_set_next_hop(bgpkt_msg *msg,
@@ -392,7 +401,10 @@ bgpkt_error bgpkt_update_set_aggregator(bgpkt_msg *msg, uint32_t as,
         return BGPKT_ERR_BAD_ATTRIBUTE;
     }
     /* Record the AS size only after validation: a failed setter
-     * must not change the message. */
+     * must not change the message. Save the previous size so the
+     * failure path below can restore it. */
+    int old_as4 = msg->as4;
+    int old_as4_known = msg->as4_known;
     rc = update_check_as4(msg, as4);
     if (rc != BGPKT_OK) {
         return rc;
@@ -408,6 +420,8 @@ bgpkt_error bgpkt_update_set_aggregator(bgpkt_msg *msg, uint32_t as,
     }
     rc = bgpkt_msg_add_attr(msg, 0xC0, 7, value, vlen);
     if (rc != BGPKT_OK) {
+        msg->as4 = old_as4;
+        msg->as4_known = old_as4_known;
         return rc;
     }
     msg->has_aggregator = 1;
