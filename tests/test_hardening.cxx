@@ -394,3 +394,139 @@ TEST(Hardening, RawMpNextHopSetterLong) {
         bgpkt_msg_free(msg);
     }
 }
+
+/* A failing allocator: fails the Nth allocation attempt (alloc
+ * or realloc), counting from creation. A failed setter must
+ * leave the message unchanged; these tests sweep every
+ * allocation point of a setter and check exactly that. */
+struct FailState {
+    int fail_at; /* -1 = never fail */
+    int count;
+};
+
+static void *FailAlloc(size_t size, void *ctx) {
+    FailState *s = static_cast<FailState *>(ctx);
+    if (s->fail_at >= 0 && s->count == s->fail_at) {
+        s->count++;
+        return nullptr;
+    }
+    s->count++;
+    return malloc(size == 0 ? 1 : size);
+}
+
+static void *FailRealloc(void *ptr, size_t size, void *ctx) {
+    FailState *s = static_cast<FailState *>(ctx);
+    if (s->fail_at >= 0 && s->count == s->fail_at) {
+        s->count++;
+        return nullptr;
+    }
+    s->count++;
+    return realloc(ptr, size == 0 ? 1 : size);
+}
+
+static void FailFree(void *ptr, void *ctx) {
+    (void)ctx;
+    free(ptr);
+}
+
+static bgpkt_allocator FailAllocator(FailState *s) {
+    bgpkt_allocator a;
+    a.alloc = FailAlloc;
+    a.realloc = FailRealloc;
+    a.free = FailFree;
+    a.ctx = s;
+    return a;
+}
+
+static bgpkt_msg *NewOpenWithFailAlloc(FailState *s) {
+    bgpkt_allocator alloc = FailAllocator(s);
+    bgpkt_msg *msg = nullptr;
+    const uint8_t router[4] = {10, 0, 0, 1};
+    EXPECT_EQ(bgpkt_msg_new_open(&alloc, 65001, 180, router, &msg),
+              BGPKT_OK);
+    return msg;
+}
+
+/* BUG D: bgpkt_open_add_capability left state behind on failure.
+ * It creates an empty type-2 parameter, then appends the
+ * capability bytes to it, then records the cap in the caps list
+ * -- and any of those three allocations can fail. On failure the
+ * empty parameter stayed (and, for a late failure, the parameter
+ * bytes stayed without a cap entry), so the message's view and
+ * its wire form disagreed. */
+TEST(Hardening, OpenCapabilityFailureLeavesNoParam) {
+    /* add_capability(200, 3 bytes) allocates four times: the
+     * parameter array, the parameter value, the caps array, and
+     * the cap value copy. Fail each in turn. */
+    const std::array<uint8_t, 3> value = {1, 2, 3};
+    for (int k = 0; k < 5; k++) {
+        FailState state;
+        state.fail_at = -1;
+        state.count = 0;
+        bgpkt_msg *msg = NewOpenWithFailAlloc(&state);
+        ASSERT_NE(msg, nullptr);
+        int base = state.count;
+        state.fail_at = base + k;
+        bgpkt_error rc = bgpkt_open_add_capability(msg, 200,
+                                                   value.data(),
+                                                   value.size());
+        state.fail_at = -1;
+        if (rc == BGPKT_ERR_NOSPACE) {
+            EXPECT_EQ(bgpkt_open_opt_param_count(msg), 0u)
+                << "k=" << k;
+            EXPECT_EQ(bgpkt_open_capability_count(msg), 0u)
+                << "k=" << k;
+            /* The message is still usable: retrying succeeds. */
+            EXPECT_EQ(bgpkt_open_add_capability(msg, 200, value.data(),
+                                                value.size()),
+                      BGPKT_OK);
+            EXPECT_EQ(bgpkt_open_opt_param_count(msg), 1u);
+            EXPECT_EQ(bgpkt_open_capability_count(msg), 1u);
+        } else {
+            EXPECT_EQ(rc, BGPKT_OK) << "k=" << k;
+            EXPECT_EQ(bgpkt_open_opt_param_count(msg), 1u);
+            EXPECT_EQ(bgpkt_open_capability_count(msg), 1u);
+        }
+        bgpkt_msg_free(msg);
+    }
+}
+
+TEST(Hardening, OpenCapabilityFailureOnExistingParam) {
+    const std::array<uint8_t, 3> first = {1, 2, 3};
+    const std::array<uint8_t, 3> second = {4, 5, 6};
+    for (int k = 0; k < 4; k++) {
+        FailState state;
+        state.fail_at = -1;
+        state.count = 0;
+        bgpkt_msg *msg = NewOpenWithFailAlloc(&state);
+        ASSERT_NE(msg, nullptr);
+        ASSERT_EQ(bgpkt_open_add_capability(msg, 200, first.data(),
+                                            first.size()),
+                  BGPKT_OK);
+        ASSERT_EQ(bgpkt_open_opt_param_count(msg), 1u);
+        ASSERT_EQ(bgpkt_open_capability_count(msg), 1u);
+        int base = state.count;
+        state.fail_at = base + k;
+        bgpkt_error rc = bgpkt_open_add_capability(msg, 201,
+                                                   second.data(),
+                                                   second.size());
+        state.fail_at = -1;
+        if (rc == BGPKT_ERR_NOSPACE) {
+            EXPECT_EQ(bgpkt_open_opt_param_count(msg), 1u)
+                << "k=" << k;
+            EXPECT_EQ(bgpkt_open_capability_count(msg), 1u)
+                << "k=" << k;
+            EXPECT_EQ(bgpkt_open_has_capability(msg, 201), 0);
+            /* The parameter bytes are rolled back too: still
+             * exactly one capability (5 bytes) in the parameter. */
+            const bgpkt_opt_param *param =
+                bgpkt_open_opt_param_at(msg, 0);
+            ASSERT_NE(param, nullptr);
+            EXPECT_EQ(param->len, 5u) << "k=" << k;
+        } else {
+            EXPECT_EQ(rc, BGPKT_OK) << "k=" << k;
+            EXPECT_EQ(bgpkt_open_capability_count(msg), 2u);
+        }
+        bgpkt_msg_free(msg);
+    }
+}

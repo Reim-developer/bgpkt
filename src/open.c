@@ -139,26 +139,49 @@ bgpkt_error bgpkt_open_add_capability(bgpkt_msg *msg, uint8_t code,
             param = &msg->params[i];
         }
     }
-    if (param == NULL) {
-        rc = bgpkt_msg_add_param(msg, 2, NULL, 0);
+    {
+        int created = param == NULL;
+        size_t old_len = 0;
+        if (param == NULL) {
+            rc = bgpkt_msg_add_param(msg, 2, NULL, 0);
+            if (rc != BGPKT_OK) {
+                return rc;
+            }
+            param = &msg->params[msg->param_count - 1];
+        }
+        old_len = param->len;
+        grown = (uint8_t *)bgpkt_realloc(&msg->alloc, param->value,
+                                         param->len + 2 + value_len);
+        if (grown == NULL) {
+            /* Roll back a parameter this call created: a failed
+             * setter must not change the message. */
+            if (created) {
+                bgpkt_free(&msg->alloc, param->value);
+                msg->param_count--;
+            }
+            return BGPKT_ERR_NOSPACE;
+        }
+        param->value = grown;
+        param->value[param->len] = code;
+        param->value[param->len + 1] = (uint8_t)value_len;
+        if (value_len > 0) {
+            memcpy(param->value + param->len + 2, value, value_len);
+        }
+        param->len += 2 + value_len;
+        rc = bgpkt_msg_add_cap(msg, code, value, value_len);
         if (rc != BGPKT_OK) {
+            /* Roll back the parameter bytes too: without the cap
+             * entry the message's view and its wire form would
+             * disagree. */
+            param->len = old_len;
+            if (created) {
+                bgpkt_free(&msg->alloc, param->value);
+                msg->param_count--;
+            }
             return rc;
         }
-        param = &msg->params[msg->param_count - 1];
     }
-    grown = (uint8_t *)bgpkt_realloc(&msg->alloc, param->value,
-                                     param->len + 2 + value_len);
-    if (grown == NULL) {
-        return BGPKT_ERR_NOSPACE;
-    }
-    param->value = grown;
-    param->value[param->len] = code;
-    param->value[param->len + 1] = (uint8_t)value_len;
-    if (value_len > 0) {
-        memcpy(param->value + param->len + 2, value, value_len);
-    }
-    param->len += 2 + value_len;
-    return bgpkt_msg_add_cap(msg, code, value, value_len);
+    return BGPKT_OK;
 }
 
 bgpkt_error bgpkt_open_add_capability_as4(bgpkt_msg *msg, uint32_t as4) {
