@@ -87,8 +87,12 @@ Message kinds match the wire type numbers: `BGPKT_MSG_OPEN = 1`,
 
 Encode is a validation pass too: a message that breaks the wire
 rules (missing required attributes, duplicate attributes, bad
-prefixes) fails here instead of emitting bad bytes. A decoded
-message always re-encodes to the exact input bytes.
+prefixes) fails here instead of emitting bad bytes. An attribute
+length the wire cannot represent is `BGPKT_ERR_BAD_ATTRIBUTE`:
+over 255 bytes without the extended-length bit, over 65,535
+with it. That is distinct from the total-message cap, which is
+`BGPKT_ERR_BAD_LENGTH`. A decoded message always re-encodes to
+the exact input bytes.
 
 ## OPEN
 
@@ -238,7 +242,9 @@ the recorded size returns `BGPKT_ERR_BAD_ATTRIBUTE`. An AS that
 does not fit the selected width is `BGPKT_ERR_BAD_ATTRIBUTE`.
 `bgpkt_update_add_attribute_raw()` rejects typed types 1-7 and
 14-15 (use the typed setters) and flags with unused low bits set.
-A setter that takes a value longer than 255 bytes sets the
+An unknown type also requires the Optional bit: the decoder
+rejects an unknown attribute without it, so the builder does
+too. A setter that takes a value longer than 255 bytes sets the
 extended-length bit (`0x10`) automatically; decode keeps wire
 flags verbatim.
 
@@ -249,7 +255,7 @@ typedef struct {
     uint16_t afi;
     uint8_t safi;
     const uint8_t *next_hop;            /* borrowed, NULL when empty */
-    size_t next_hop_len;                /* 4, 16 or 32 */
+    size_t next_hop_len;                /* 4, 16 or 32; up to 255 for raw families */
     const uint8_t *link_local_next_hop; /* borrowed, NULL unless 32 */
     const bgpkt_prefix *v4;             /* borrowed, NULL when empty */
     size_t v4_count;
@@ -320,10 +326,11 @@ FlowSpec takes a zero-length next hop (it carries none).
 The typed setters take IPv4 or IPv6 prefixes; the raw setters take
 verbatim NLRI bytes for any other AFI/SAFI and reject (1, 1),
 (2, 1), (1, 128), (2, 128), (25, 70) and (1, 133) — use the typed
-setters for those. The raw setters reject a next hop longer than
-32 bytes: the view stores it inline, and no standardized family
-needs more. An empty prefix list is legal: an empty MP_REACH is
-the End-of-RIB marker, an empty MP_UNREACH withdraws nothing.
+setters for those. The raw setters accept a next hop up to the
+255-byte wire cap (the view stores up to 48 bytes inline and
+heap-allocates past that). An empty prefix list is legal: an
+empty MP_REACH is the End-of-RIB marker, an empty MP_UNREACH
+withdraws nothing.
 
 An UPDATE whose MP_REACH carries NLRI must also carry ORIGIN and
 AS_PATH (RFC 4760 section 3); an empty MP_REACH is exempt, and
@@ -730,7 +737,7 @@ are transitive, so ORIGIN, AS_PATH and NEXT_HOP carry `0x40`):
 | type | name | flags | value |
 | --- | --- | --- | --- |
 | 1 | ORIGIN | `0x40` | 1 byte: 0 IGP, 1 EGP, 2 INCOMPLETE |
-| 2 | AS_PATH | `0x40` | segments: type 1 AS_SET / 2 AS_SEQUENCE, count > 0, then count ASNs of 2 bytes (4 in 4-octet mode) |
+| 2 | AS_PATH | `0x40` | segments: type 1 AS_SET / 2 AS_SEQUENCE, 0 < count <= 255, then count ASNs of 2 bytes (4 in 4-octet mode) |
 | 3 | NEXT_HOP | `0x40` | 4 bytes, must not be 0.0.0.0 |
 | 4 | MULTI_EXIT_DISC | `0x80` | 4-byte uint32 |
 | 5 | LOCAL_PREF | `0x40` | 4-byte uint32 |

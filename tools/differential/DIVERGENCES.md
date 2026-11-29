@@ -9,7 +9,7 @@ three files:
   vectors. Every one is a case where bgpkt is stricter than the
   oracle on purpose: the task's wire rules require rejection, and
   the oracle is lenient. None is a bgpkt bug.
-- `vectors_lenient.txt` — the oracle rejects, bgpkt accepts. 4
+- `vectors_lenient.txt` — the oracle rejects, bgpkt accepts. 6
   vectors. Every one is a case where bgpkt is deliberately more
   lenient: it carries bytes raw that the oracle parses typed or
   rejects outright. None is a bgpkt bug.
@@ -42,6 +42,7 @@ three files:
 | --- | --- | --- | --- |
 | `open_param` | rejects every optional parameter that is not a capability (`UnsupportedOptionalParameter`) | preserves it raw | RFC 4271 defines optional parameters beyond capabilities, and a codec that drops them is lossy. The parameter is still length-checked and round-trips byte-identically. |
 | `mp_reach_raw99`, `mp_unreach_raw99` | rejects the unknown AFI 99 / SAFI 99 at classification | carries the NLRI as validated raw bytes | same raw-carriage rule; only the framing (AFI/SAFI/NH-len/reserved) is checked |
+| `mp_reach_raw_nh48`, `mp_reach_raw_nh100` | rejects the unknown AFI 99 / SAFI 99 at classification | carries the NLRI as validated raw bytes, including a next hop up to the 255-byte wire cap (100 bytes exercises the heap path past the 48-byte inline buffer) | same raw-carriage rule; a raw family's next hop is opaque bytes, not a typed address |
 | `mp_reach_raw_bgpls_evpn` | rejects the AFI 16388 / SAFI 70 combination at classification | carries the NLRI as validated raw bytes | same raw-carriage rule; an AFI/SAFI pair the oracle knows individually but not as a pair is still raw-carried |
 
 ## Typed families (since v0.3.0)
