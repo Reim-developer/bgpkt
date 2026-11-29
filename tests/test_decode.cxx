@@ -34,9 +34,9 @@ void DecodeFailsAt(const uint8_t *bytes, size_t len, bgpkt_error code,
 }  // namespace
 
 TEST(Decode, VersionAndStrerror) {
-    EXPECT_STREQ(bgpkt_version_string(), "0.4.0");
+    EXPECT_STREQ(bgpkt_version_string(), "0.5.0");
     EXPECT_EQ(BGPKT_VERSION_MAJOR, 0);
-    EXPECT_EQ(BGPKT_VERSION_MINOR, 4);
+    EXPECT_EQ(BGPKT_VERSION_MINOR, 5);
     EXPECT_EQ(BGPKT_VERSION_PATCH, 0);
     EXPECT_NE(bgpkt_strerror(BGPKT_OK), nullptr);
     EXPECT_NE(bgpkt_strerror(BGPKT_ERR_BAD_MARKER), nullptr);
