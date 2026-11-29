@@ -1,0 +1,725 @@
+/* bgpkt decode: common header, OPEN, UPDATE, NOTIFICATION, KEEPALIVE.
+ *
+ * Error discipline: every failure reports the error code and the byte
+ * offset where it was detected. Running out of bytes mid-structure is
+ * TRUNCATED; a value that is present but wrong is the specific error
+ * for that field (BAD_MARKER, BAD_LENGTH, BAD_VERSION, BAD_AS_PATH,
+ * BAD_ATTRIBUTE, DUPLICATE_ATTRIBUTE, BAD_PREFIX, BAD_CAPABILITY,
+ * BAD_HOLD_TIME). A length that overruns its enclosing block is
+ * BAD_ATTRIBUTE (attributes) or BAD_PREFIX (prefixes); a block length
+ * that overruns the message is TRUNCATED.
+ */
+#include "internal.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#define BGPKT_HEADER_LEN 19
+#define BGPKT_MAX_LEN 4096
+#define BGPKT_MARKER_BYTE 0xFF
+
+static bgpkt_error fail(bgpkt_decode_error *err, bgpkt_error code,
+                        size_t offset, const char *fmt, ...) {
+    va_list ap;
+    if (err != NULL) {
+        err->code = code;
+        err->offset = offset;
+        va_start(ap, fmt);
+        vsnprintf(err->message, sizeof(err->message), fmt, ap);
+        va_end(ap);
+    }
+    return code;
+}
+
+static void clear_err(bgpkt_decode_error *err) {
+    if (err != NULL) {
+        err->code = BGPKT_OK;
+        err->offset = 0;
+        err->message[0] = '\0';
+    }
+}
+
+/* Parse one prefix at *pos within [pos, end). Advances *pos. */
+static bgpkt_error parse_prefix(const uint8_t *bytes, size_t *pos,
+                                size_t end, bgpkt_prefix *out,
+                                bgpkt_decode_error *err) {
+    size_t start = *pos;
+    uint8_t len;
+    size_t nbytes;
+    size_t i;
+    if (*pos >= end) {
+        return fail(err, BGPKT_ERR_TRUNCATED, start,
+                    "prefix truncated at end of block");
+    }
+    len = bytes[*pos];
+    if (len > 32) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, start,
+                    "prefix length %u exceeds 32", len);
+    }
+    nbytes = (size_t)((len + 7) / 8);
+    if (*pos + 1 + nbytes > end) {
+        return fail(err, BGPKT_ERR_TRUNCATED, start,
+                    "prefix address truncated");
+    }
+    memset(out->addr, 0, sizeof(out->addr));
+    for (i = 0; i < nbytes; i++) {
+        out->addr[i] = bytes[*pos + 1 + i];
+    }
+    out->len = len;
+    if (bgpkt_prefix_validate(out) != BGPKT_OK) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, start,
+                    "prefix has nonzero trailing bits");
+    }
+    *pos += 1 + nbytes;
+    return BGPKT_OK;
+}
+
+/* Parse an AS_PATH value into the message's segment storage. An empty
+ * value (zero segments) is legal: a locally originated route sent
+ * over iBGP carries no AS_PATH segments. A repeated AS inside the
+ * path is legal (AS prepending); only malformed segment structure
+ * is rejected. */
+static bgpkt_error decode_as_path(bgpkt_msg *msg, const uint8_t *v,
+                                  size_t vlen, size_t voff, int as4,
+                                  bgpkt_decode_error *err) {
+    size_t pos = 0;
+    size_t nseg = 0;
+    size_t width = as4 ? 4u : 2u;
+    size_t i;
+    bgpkt_as_path_segment *segs = NULL;
+    size_t filled = 0;
+
+    /* Pass 1: validate the structure and count segments. */
+    while (pos < vlen) {
+        uint8_t type;
+        uint8_t count;
+        size_t need;
+        if (vlen - pos < 2) {
+            return fail(err, BGPKT_ERR_BAD_AS_PATH, voff + pos,
+                        "AS_PATH segment header truncated");
+        }
+        type = v[pos];
+        count = v[pos + 1];
+        if (type != BGPKT_AS_SET && type != BGPKT_AS_SEQUENCE) {
+            return fail(err, BGPKT_ERR_BAD_AS_PATH, voff + pos,
+                        "AS_PATH segment type %u is not AS_SET or "
+                        "AS_SEQUENCE",
+                        type);
+        }
+        if (count == 0) {
+            return fail(err, BGPKT_ERR_BAD_AS_PATH, voff + pos + 1,
+                        "AS_PATH segment has zero AS numbers");
+        }
+        need = (size_t)count * width;
+        if (vlen - pos - 2 < need) {
+            return fail(err, BGPKT_ERR_BAD_AS_PATH, voff + pos,
+                        "AS_PATH segment truncated");
+        }
+        pos += 2 + need;
+        nseg++;
+    }
+
+    /* Pass 2: fill the message's segment storage. */
+    if (nseg > 0) {
+        segs = (bgpkt_as_path_segment *)bgpkt_alloc(
+            &msg->alloc, nseg * sizeof(*segs));
+        if (segs == NULL) {
+            return fail(err, BGPKT_ERR_NOSPACE, voff,
+                        "out of memory");
+        }
+        for (i = 0; i < nseg; i++) {
+            segs[i].type = 0;
+            segs[i].asns = NULL;
+            segs[i].count = 0;
+        }
+    }
+    pos = 0;
+    while (pos < vlen) {
+        uint8_t count = v[pos + 1];
+        uint32_t *asns = NULL;
+        size_t j;
+        if (count > 0) {
+            asns = (uint32_t *)bgpkt_alloc(
+                &msg->alloc, (size_t)count * sizeof(uint32_t));
+            if (asns == NULL) {
+                for (j = 0; j < filled; j++) {
+                    bgpkt_free(&msg->alloc, segs[j].asns);
+                }
+                bgpkt_free(&msg->alloc, segs);
+                return fail(err, BGPKT_ERR_NOSPACE, voff,
+                            "out of memory");
+            }
+            for (j = 0; j < count; j++) {
+                if (as4) {
+                    asns[j] = bgpkt_rd_u32(v + pos + 2 + j * 4);
+                } else {
+                    asns[j] = bgpkt_rd_u16(v + pos + 2 + j * 2);
+                }
+            }
+        }
+        segs[filled].type = v[pos];
+        segs[filled].asns = asns;
+        segs[filled].count = count;
+        filled++;
+        pos += 2 + (size_t)count * width;
+    }
+    bgpkt_msg_free_segments(msg);
+    msg->as_path_segments = segs;
+    msg->as_path_count = nseg;
+    msg->as_path_cap = nseg;
+    msg->has_as_path = 1;
+    msg->as_path_view.segments = segs;
+    msg->as_path_view.count = nseg;
+    msg->as_path_view.as4 = as4;
+    return BGPKT_OK;
+}
+
+/* Validate one typed attribute value and record the typed view in the
+ * message. value_off is the offset of the value bytes in the input. */
+static bgpkt_error decode_typed_attr(bgpkt_msg *msg, uint8_t type,
+                                     const uint8_t *v, size_t vlen,
+                                     size_t value_off, int as4,
+                                     bgpkt_decode_error *err) {
+    switch (type) {
+    case 1: /* ORIGIN */
+        if (vlen != 1) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off,
+                        "ORIGIN length %u is not 1", (unsigned)vlen);
+        }
+        if (v[0] > 2) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off,
+                        "ORIGIN value %u is not 0, 1 or 2", v[0]);
+        }
+        msg->has_origin = 1;
+        msg->origin = v[0];
+        return BGPKT_OK;
+    case 2: /* AS_PATH */
+        return decode_as_path(msg, v, vlen, value_off, as4, err);
+    case 3: /* NEXT_HOP */
+        if (vlen != 4) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off,
+                        "NEXT_HOP length %u is not 4", (unsigned)vlen);
+        }
+        if (v[0] == 0 && v[1] == 0 && v[2] == 0 && v[3] == 0) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off,
+                        "NEXT_HOP must not be 0.0.0.0");
+        }
+        msg->has_next_hop = 1;
+        memcpy(msg->next_hop, v, 4);
+        return BGPKT_OK;
+    case 4: /* MULTI_EXIT_DISC */
+        if (vlen != 4) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off,
+                        "MULTI_EXIT_DISC length %u is not 4",
+                        (unsigned)vlen);
+        }
+        msg->has_med = 1;
+        msg->med = bgpkt_rd_u32(v);
+        return BGPKT_OK;
+    case 5: /* LOCAL_PREF */
+        if (vlen != 4) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off,
+                        "LOCAL_PREF length %u is not 4", (unsigned)vlen);
+        }
+        msg->has_local_pref = 1;
+        msg->local_pref = bgpkt_rd_u32(v);
+        return BGPKT_OK;
+    case 6: /* ATOMIC_AGGREGATE */
+        if (vlen != 0) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off,
+                        "ATOMIC_AGGREGATE length %u is not 0",
+                        (unsigned)vlen);
+        }
+        msg->has_atomic = 1;
+        return BGPKT_OK;
+    case 7: /* AGGREGATOR */
+        if (vlen != (as4 ? 8u : 6u)) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off,
+                        "AGGREGATOR length %u is not %u",
+                        (unsigned)vlen, as4 ? 8u : 6u);
+        }
+        msg->has_aggregator = 1;
+        if (as4) {
+            msg->agg_as = bgpkt_rd_u32(v);
+            memcpy(msg->agg_addr, v + 4, 4);
+        } else {
+            msg->agg_as = bgpkt_rd_u16(v);
+            memcpy(msg->agg_addr, v + 2, 4);
+        }
+        return BGPKT_OK;
+    default:
+        return fail(err, BGPKT_ERR_INVALID, value_off,
+                    "internal error: untyped attribute in typed path");
+    }
+}
+
+/* Validate the capabilities inside one type-2 optional parameter
+ * value. value_off is the offset of the value bytes in the input. */
+static bgpkt_error decode_capabilities(const uint8_t *v, size_t vlen,
+                                       size_t value_off,
+                                       bgpkt_decode_error *err) {
+    size_t pos = 0;
+    while (pos < vlen) {
+        uint8_t code;
+        uint8_t clen;
+        bgpkt_error rc;
+        if (vlen - pos < 2) {
+            return fail(err, BGPKT_ERR_BAD_CAPABILITY, value_off + pos,
+                        "capability header truncated");
+        }
+        code = v[pos];
+        clen = v[pos + 1];
+        if (vlen - pos - 2 < clen) {
+            return fail(err, BGPKT_ERR_BAD_CAPABILITY, value_off + pos,
+                        "capability value truncated");
+        }
+        rc = bgpkt_capability_length_check(code, clen);
+        if (rc != BGPKT_OK) {
+            return fail(err, BGPKT_ERR_BAD_CAPABILITY, value_off + pos,
+                        "capability %u has wrong length %u", code, clen);
+        }
+        pos += 2u + (size_t)clen;
+    }
+    return BGPKT_OK;
+}
+
+static bgpkt_error decode_open(bgpkt_msg *msg, const uint8_t *bytes,
+                               size_t len, bgpkt_decode_error *err) {
+    size_t body_len = len - BGPKT_HEADER_LEN;
+    uint8_t opt_len;
+    size_t params_end;
+    size_t pos;
+    if (body_len < 10) {
+        return fail(err, BGPKT_ERR_TRUNCATED, len,
+                    "OPEN body is %u bytes, need at least 10",
+                    (unsigned)body_len);
+    }
+    if (bytes[19] != 4) {
+        return fail(err, BGPKT_ERR_BAD_VERSION, 19,
+                    "OPEN version %u is not 4", bytes[19]);
+    }
+    msg->my_as = bgpkt_rd_u16(bytes + 20);
+    msg->hold_time = bgpkt_rd_u16(bytes + 22);
+    if (msg->hold_time == 1 || msg->hold_time == 2) {
+        return fail(err, BGPKT_ERR_BAD_HOLD_TIME, 22,
+                    "OPEN hold time %u must be 0 or >= 3",
+                    msg->hold_time);
+    }
+    memcpy(msg->router_id, bytes + 24, 4);
+    if (msg->router_id[0] == 0 && msg->router_id[1] == 0 &&
+        msg->router_id[2] == 0 && msg->router_id[3] == 0) {
+        return fail(err, BGPKT_ERR_INVALID, 24,
+                    "OPEN router id must not be 0.0.0.0");
+    }
+    opt_len = bytes[28];
+    params_end = BGPKT_HEADER_LEN + 10u + (size_t)opt_len;
+    if (params_end > len) {
+        return fail(err, BGPKT_ERR_TRUNCATED, BGPKT_HEADER_LEN + 10,
+                    "optional parameters overrun the message");
+    }
+    if (params_end < len) {
+        return fail(err, BGPKT_ERR_BAD_LENGTH, params_end,
+                    "trailing bytes after optional parameters");
+    }
+    pos = BGPKT_HEADER_LEN + 10;
+    while (pos < params_end) {
+        uint8_t ptype;
+        uint8_t plen;
+        bgpkt_error rc;
+        if (params_end - pos < 2) {
+            return fail(err, BGPKT_ERR_TRUNCATED, pos,
+                        "optional parameter header truncated");
+        }
+        ptype = bytes[pos];
+        plen = bytes[pos + 1];
+        if (params_end - pos - 2 < plen) {
+            return fail(err, BGPKT_ERR_TRUNCATED, pos,
+                        "optional parameter value truncated");
+        }
+        if (ptype == 2) {
+            rc = decode_capabilities(bytes + pos + 2, plen, pos + 2,
+                                     err);
+            if (rc != BGPKT_OK) {
+                return rc;
+            }
+        }
+        rc = bgpkt_msg_add_param(msg, ptype, bytes + pos + 2, plen);
+        if (rc != BGPKT_OK) {
+            return fail(err, rc, pos, "out of memory");
+        }
+        if (ptype == 2) {
+            /* Materialize the capability views from the stored
+             * parameter value. */
+            size_t cpos = 0;
+            while (cpos + 2 <= (size_t)plen) {
+                size_t clen = bytes[pos + 2 + cpos + 1];
+                rc = bgpkt_msg_add_cap(msg, bytes[pos + 2 + cpos],
+                                       bytes + pos + 2 + cpos + 2, clen);
+                if (rc != BGPKT_OK) {
+                    return fail(err, rc, pos, "out of memory");
+                }
+                cpos += 2 + clen;
+            }
+        }
+        pos += 2u + (size_t)plen;
+    }
+    return BGPKT_OK;
+}
+
+static bgpkt_error decode_notification(bgpkt_msg *msg, const uint8_t *bytes,
+                                       size_t len,
+                                       bgpkt_decode_error *err) {
+    size_t body_len = len - BGPKT_HEADER_LEN;
+    if (body_len < 2) {
+        return fail(err, BGPKT_ERR_TRUNCATED, len,
+                    "NOTIFICATION body is %u bytes, need at least 2",
+                    (unsigned)body_len);
+    }
+    msg->notif_code = bytes[19];
+    msg->notif_subcode = bytes[20];
+    if (body_len > 2) {
+        msg->notif_data = bgpkt_alloc_copy_bytes(
+            &msg->alloc, bytes + 21, body_len - 2);
+        if (msg->notif_data == NULL) {
+            return fail(err, BGPKT_ERR_NOSPACE, 21, "out of memory");
+        }
+        msg->notif_data_len = body_len - 2;
+    }
+    return BGPKT_OK;
+}
+
+static bgpkt_error decode_update(bgpkt_msg *msg, const uint8_t *bytes,
+                                 size_t len, bgpkt_decode_error *err) {
+    size_t body_len = len - BGPKT_HEADER_LEN;
+    uint16_t withdrawn_len;
+    uint16_t attr_len;
+    size_t wend;
+    size_t astart;
+    size_t aend;
+    size_t pos;
+    bgpkt_error rc;
+    if (body_len < 2) {
+        return fail(err, BGPKT_ERR_TRUNCATED, len,
+                    "UPDATE body is %u bytes, need at least 2",
+                    (unsigned)body_len);
+    }
+    withdrawn_len = bgpkt_rd_u16(bytes + 19);
+    wend = BGPKT_HEADER_LEN + 2u + (size_t)withdrawn_len;
+    if (wend > len) {
+        return fail(err, BGPKT_ERR_TRUNCATED, 19,
+                    "withdrawn routes overrun the message");
+    }
+    pos = BGPKT_HEADER_LEN + 2;
+    while (pos < wend) {
+        bgpkt_prefix prefix;
+        rc = parse_prefix(bytes, &pos, wend, &prefix, err);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+        rc = bgpkt_msg_add_prefix(msg, 1, &prefix);
+        if (rc != BGPKT_OK) {
+            return fail(err, rc, pos, "out of memory");
+        }
+    }
+    if (wend + 2 > len) {
+        return fail(err, BGPKT_ERR_TRUNCATED, wend,
+                    "attribute length field truncated");
+    }
+    attr_len = bgpkt_rd_u16(bytes + wend);
+    astart = wend + 2;
+    aend = astart + (size_t)attr_len;
+    if (aend > len) {
+        return fail(err, BGPKT_ERR_TRUNCATED, wend,
+                    "path attributes overrun the message");
+    }
+    pos = astart;
+    while (pos < aend) {
+        size_t attr_start = pos;
+        uint8_t flags;
+        uint8_t type;
+        size_t vlen;
+        size_t value_off;
+        size_t i;
+        if (aend - pos < 2) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
+                        "attribute header truncated");
+        }
+        flags = bytes[pos];
+        type = bytes[pos + 1];
+        if ((flags & 0x0Fu) != 0) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
+                        "attribute has unused flag bits set");
+        }
+        if (bgpkt_attr_is_typed(type)) {
+            if ((uint8_t)(flags & ~0x10u) !=
+                bgpkt_attr_expected_flags(type)) {
+                return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
+                            "attribute type %u has wrong flags 0x%02x",
+                            type, flags);
+            }
+        } else if ((flags & 0x80u) == 0) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
+                        "unknown well-known attribute type %u", type);
+        }
+        for (i = 0; i < msg->attr_count; i++) {
+            if (msg->attrs[i].type == type) {
+                return fail(err, BGPKT_ERR_DUPLICATE_ATTRIBUTE,
+                            attr_start,
+                            "duplicate attribute type %u", type);
+            }
+        }
+        if ((flags & 0x10u) != 0) {
+            if (aend - pos < 4) {
+                return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
+                            "extended attribute length truncated");
+            }
+            vlen = bgpkt_rd_u16(bytes + pos + 2);
+            value_off = pos + 4;
+        } else {
+            if (aend - pos < 3) {
+                return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
+                            "attribute length truncated");
+            }
+            vlen = bytes[pos + 2];
+            value_off = pos + 3;
+        }
+        if (aend - value_off < vlen) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, attr_start,
+                        "attribute length %u overruns the attribute "
+                        "block",
+                        (unsigned)vlen);
+        }
+        if (bgpkt_attr_is_typed(type)) {
+            rc = decode_typed_attr(msg, type, bytes + value_off, vlen,
+                                   value_off, msg->as4, err);
+            if (rc != BGPKT_OK) {
+                return rc;
+            }
+        }
+        rc = bgpkt_msg_add_attr(msg, flags, type, bytes + value_off,
+                                vlen);
+        if (rc != BGPKT_OK) {
+            return fail(err, rc, attr_start, "out of memory");
+        }
+        pos = value_off + vlen;
+    }
+    pos = aend;
+    while (pos < len) {
+        bgpkt_prefix prefix;
+        rc = parse_prefix(bytes, &pos, len, &prefix, err);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+        rc = bgpkt_msg_add_prefix(msg, 0, &prefix);
+        if (rc != BGPKT_OK) {
+            return fail(err, rc, pos, "out of memory");
+        }
+    }
+    if (msg->nlri_count > 0) {
+        if (!msg->has_origin) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, aend,
+                        "NLRI present but ORIGIN is missing");
+        }
+        if (!msg->has_as_path) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, aend,
+                        "NLRI present but AS_PATH is missing");
+        }
+        if (!msg->has_next_hop) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, aend,
+                        "NLRI present but NEXT_HOP is missing");
+        }
+    }
+    return BGPKT_OK;
+}
+
+bgpkt_error bgpkt_decode_with_opts(const uint8_t *bytes, size_t len,
+                                   const bgpkt_allocator *alloc,
+                                   const bgpkt_decode_opts *opts,
+                                   bgpkt_msg **out,
+                                   bgpkt_decode_error *err) {
+    bgpkt_allocator checked;
+    bgpkt_msg *msg = NULL;
+    uint16_t total;
+    uint8_t type;
+    size_t i;
+    bgpkt_error rc;
+    if (out == NULL) {
+        return BGPKT_ERR_INVALID;
+    }
+    *out = NULL;
+    clear_err(err);
+    if (bytes == NULL) {
+        return fail(err, BGPKT_ERR_INVALID, 0, "NULL input");
+    }
+    if (bgpkt_alloc_init(&checked, alloc) != 0) {
+        return fail(err, BGPKT_ERR_INVALID, 0, "bad allocator");
+    }
+    if (len < BGPKT_HEADER_LEN) {
+        return fail(err, BGPKT_ERR_TRUNCATED, len,
+                    "message is %u bytes, shorter than the 19-byte "
+                    "header",
+                    (unsigned)len);
+    }
+    for (i = 0; i < 16; i++) {
+        if (bytes[i] != BGPKT_MARKER_BYTE) {
+            return fail(err, BGPKT_ERR_BAD_MARKER, i,
+                        "marker byte %u is 0x%02x, not 0xFF",
+                        (unsigned)i, bytes[i]);
+        }
+    }
+    total = bgpkt_rd_u16(bytes + 16);
+    if (total < BGPKT_HEADER_LEN || total > BGPKT_MAX_LEN) {
+        return fail(err, BGPKT_ERR_BAD_LENGTH, 16,
+                    "length %u is outside 19..4096", total);
+    }
+    if ((size_t)total != len) {
+        return fail(err, BGPKT_ERR_BAD_LENGTH, 16,
+                    "length field %u does not match input length %u",
+                    total, (unsigned)len);
+    }
+    type = bytes[18];
+    if (type == 5) {
+        return fail(err, BGPKT_ERR_UNSUPPORTED, 18,
+                    "ROUTE-REFRESH is not decoded in this version");
+    }
+    if (type < 1 || type > 4) {
+        return fail(err, BGPKT_ERR_BAD_TYPE, 18,
+                    "unknown message type %u", type);
+    }
+    if (type == 4 && total != BGPKT_HEADER_LEN) {
+        return fail(err, BGPKT_ERR_BAD_LENGTH, 16,
+                    "KEEPALIVE length %u is not 19", total);
+    }
+    msg = bgpkt_msg_new(alloc, (enum bgpkt_msg_kind)type);
+    if (msg == NULL) {
+        return fail(err, BGPKT_ERR_NOSPACE, 0, "out of memory");
+    }
+    msg->as4 = (opts != NULL && opts->as4_octet != 0) ? 1 : 0;
+    msg->as4_known = 1;
+    switch (type) {
+    case 1:
+        rc = decode_open(msg, bytes, len, err);
+        break;
+    case 2:
+        rc = decode_update(msg, bytes, len, err);
+        break;
+    case 3:
+        rc = decode_notification(msg, bytes, len, err);
+        break;
+    default: /* KEEPALIVE: no body */
+        rc = BGPKT_OK;
+        break;
+    }
+    if (rc != BGPKT_OK) {
+        bgpkt_msg_free(msg);
+        return rc;
+    }
+    *out = msg;
+    return BGPKT_OK;
+}
+
+bgpkt_error bgpkt_decode(const uint8_t *bytes, size_t len,
+                         const bgpkt_allocator *alloc, bgpkt_msg **out,
+                         bgpkt_decode_error *err) {
+    return bgpkt_decode_with_opts(bytes, len, alloc, NULL, out, err);
+}
+
+enum bgpkt_msg_kind bgpkt_msg_kind(const bgpkt_msg *msg) {
+    if (msg == NULL) {
+        return (enum bgpkt_msg_kind)0;
+    }
+    return msg->kind;
+}
+
+bgpkt_error bgpkt_msg_new_keepalive(const bgpkt_allocator *alloc,
+                                    bgpkt_msg **out) {
+    bgpkt_msg *msg;
+    if (out == NULL) {
+        return BGPKT_ERR_INVALID;
+    }
+    *out = NULL;
+    msg = bgpkt_msg_new(alloc, BGPKT_MSG_KEEPALIVE);
+    if (msg == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    *out = msg;
+    return BGPKT_OK;
+}
+
+bgpkt_error bgpkt_msg_new_notification(const bgpkt_allocator *alloc,
+                                       uint8_t code, uint8_t subcode,
+                                       const uint8_t *data, size_t data_len,
+                                       bgpkt_msg **out) {
+    bgpkt_msg *msg;
+    if (out == NULL) {
+        return BGPKT_ERR_INVALID;
+    }
+    *out = NULL;
+    if (data == NULL && data_len != 0) {
+        return BGPKT_ERR_INVALID;
+    }
+    msg = bgpkt_msg_new(alloc, BGPKT_MSG_NOTIFICATION);
+    if (msg == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    msg->notif_code = code;
+    msg->notif_subcode = subcode;
+    if (data_len > 0) {
+        msg->notif_data =
+            bgpkt_alloc_copy_bytes(&msg->alloc, data, data_len);
+        if (msg->notif_data == NULL) {
+            bgpkt_msg_free(msg);
+            return BGPKT_ERR_NOSPACE;
+        }
+        msg->notif_data_len = data_len;
+    }
+    *out = msg;
+    return BGPKT_OK;
+}
+
+bgpkt_error bgpkt_msg_new_open(const bgpkt_allocator *alloc, uint16_t my_as,
+                               uint16_t hold_time,
+                               const uint8_t router_id[4],
+                               bgpkt_msg **out) {
+    bgpkt_msg *msg;
+    if (out == NULL) {
+        return BGPKT_ERR_INVALID;
+    }
+    *out = NULL;
+    if (router_id == NULL) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (hold_time == 1 || hold_time == 2) {
+        return BGPKT_ERR_BAD_HOLD_TIME;
+    }
+    if (router_id[0] == 0 && router_id[1] == 0 && router_id[2] == 0 &&
+        router_id[3] == 0) {
+        return BGPKT_ERR_INVALID;
+    }
+    msg = bgpkt_msg_new(alloc, BGPKT_MSG_OPEN);
+    if (msg == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    msg->my_as = my_as;
+    msg->hold_time = hold_time;
+    memcpy(msg->router_id, router_id, 4);
+    *out = msg;
+    return BGPKT_OK;
+}
+
+uint8_t bgpkt_notification_code(const bgpkt_msg *msg) {
+    return msg == NULL ? 0 : msg->notif_code;
+}
+
+uint8_t bgpkt_notification_subcode(const bgpkt_msg *msg) {
+    return msg == NULL ? 0 : msg->notif_subcode;
+}
+
+const uint8_t *bgpkt_notification_data(const bgpkt_msg *msg,
+                                       size_t *data_len) {
+    if (data_len != NULL) {
+        *data_len = msg == NULL ? 0 : msg->notif_data_len;
+    }
+    return msg == NULL ? NULL : msg->notif_data;
+}
