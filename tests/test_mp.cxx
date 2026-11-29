@@ -496,3 +496,326 @@ TEST(Mp, AccessorsOnNullAndAbsent) {
     EXPECT_EQ(bgpkt_update_mp_unreach(msg), nullptr);
     bgpkt_msg_free(msg);
 }
+
+namespace {
+
+bgpkt_msg *NewUpdateWithOriginAsPath() {
+    bgpkt_msg *msg = nullptr;
+    bgpkt_as_path_segment seg;
+    uint32_t asns[2] = {65001, 65002};
+    seg.type = BGPKT_AS_SEQUENCE;
+    seg.count = 2;
+    seg.asns = asns;
+    if (bgpkt_msg_new_update(nullptr, &msg) != BGPKT_OK) {
+        return nullptr;
+    }
+    if (bgpkt_update_set_origin(msg, 0) != BGPKT_OK) {
+        bgpkt_msg_free(msg);
+        return nullptr;
+    }
+    if (bgpkt_update_set_as_path(msg, &seg, 1, 0) != BGPKT_OK) {
+        bgpkt_msg_free(msg);
+        return nullptr;
+    }
+    return msg;
+}
+
+bgpkt_prefix Prefix4(uint8_t len, uint8_t a, uint8_t b, uint8_t c) {
+    bgpkt_prefix p;
+    memset(&p, 0, sizeof(p));
+    p.len = len;
+    p.addr[0] = a;
+    p.addr[1] = b;
+    p.addr[2] = c;
+    p.addr[3] = 0;
+    return p;
+}
+
+bgpkt_prefix6 Prefix6Struct(uint8_t len, const uint8_t *addr) {
+    bgpkt_prefix6 p;
+    memset(&p, 0, sizeof(p));
+    p.len = len;
+    memcpy(p.addr, addr, 16);
+    return p;
+}
+
+}  // namespace
+
+TEST(Mp, SetReachV4) {
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    uint8_t nh[4] = {0xC6, 0x33, 0x64, 0x01};
+    bgpkt_prefix p = Prefix4(24, 0xC6, 0x00, 0x71);
+    ASSERT_EQ(bgpkt_update_set_mp_reach(msg, nh, &p, 1), BGPKT_OK);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
+    ASSERT_NE(reach, nullptr);
+    EXPECT_EQ(reach->afi, 1);
+    EXPECT_EQ(reach->v4_count, 1u);
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpReachV4,
+                                   kUpdateMpReachV4 +
+                                       sizeof(kUpdateMpReachV4)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Mp, SetReachV6) {
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    uint8_t nh[16];
+    memcpy(nh, kNhV6.data(), 16);
+    uint8_t a1[16] = {0x20, 0x01, 0x0D, 0xB8, 0x00, 0x01};
+    uint8_t a2[16] = {0x20, 0x01, 0x0D, 0xB8, 0x00, 0x02};
+    bgpkt_prefix6 p[2];
+    p[0] = Prefix6Struct(48, a1);
+    p[1] = Prefix6Struct(48, a2);
+    ASSERT_EQ(bgpkt_update_set_mp_reach6(msg, nh, nullptr, p, 2),
+              BGPKT_OK);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
+    ASSERT_NE(reach, nullptr);
+    EXPECT_EQ(reach->afi, 2);
+    EXPECT_EQ(reach->v6_count, 2u);
+    EXPECT_EQ(reach->link_local_next_hop, nullptr);
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpReachV6,
+                                   kUpdateMpReachV6 +
+                                       sizeof(kUpdateMpReachV6)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Mp, SetReachV6LinkLocal) {
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    uint8_t nh[16];
+    uint8_t ll[16] = {0xFE, 0x80, 0, 0, 0, 0, 0, 0,
+                      0,    0,    0, 0, 0, 0, 0, 0x01};
+    memcpy(nh, kNhV6.data(), 16);
+    uint8_t a[16] = {0x20, 0x01, 0x0D, 0xB8};
+    bgpkt_prefix6 p = Prefix6Struct(32, a);
+    ASSERT_EQ(bgpkt_update_set_mp_reach6(msg, nh, ll, &p, 1), BGPKT_OK);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
+    ASSERT_NE(reach, nullptr);
+    EXPECT_EQ(reach->next_hop_len, 32u);
+    ASSERT_NE(reach->link_local_next_hop, nullptr);
+    EXPECT_EQ(reach->link_local_next_hop[0], 0xFE);
+    EXPECT_EQ(reach->link_local_next_hop[1], 0x80);
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpReachV6LL,
+                                   kUpdateMpReachV6LL +
+                                       sizeof(kUpdateMpReachV6LL)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Mp, SetUnreachV6) {
+    bgpkt_msg *msg = nullptr;
+    ASSERT_EQ(bgpkt_msg_new_update(nullptr, &msg), BGPKT_OK);
+    ASSERT_NE(msg, nullptr);
+    uint8_t a[16] = {0x20, 0x01, 0x0D, 0xB8, 0x00, 0x03};
+    bgpkt_prefix6 p = Prefix6Struct(48, a);
+    ASSERT_EQ(bgpkt_update_set_mp_unreach6(msg, &p, 1), BGPKT_OK);
+    const bgpkt_mp_unreach *unreach = bgpkt_update_mp_unreach(msg);
+    ASSERT_NE(unreach, nullptr);
+    EXPECT_EQ(unreach->v6_count, 1u);
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpUnreachV6,
+                                   kUpdateMpUnreachV6 +
+                                       sizeof(kUpdateMpUnreachV6)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Mp, SetReachRaw) {
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    uint8_t nh[4] = {0x0A, 0x00, 0x00, 0x01};
+    uint8_t nlri[3] = {0x01, 0x02, 0x03};
+    ASSERT_EQ(bgpkt_update_set_mp_reach_raw(msg, 25, 70, nh, 4, nlri, 3),
+              BGPKT_OK);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
+    ASSERT_NE(reach, nullptr);
+    EXPECT_EQ(reach->afi, 25);
+    EXPECT_EQ(reach->raw_len, 3u);
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpReachRaw,
+                                   kUpdateMpReachRaw +
+                                       sizeof(kUpdateMpReachRaw)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Mp, SetReachEmpty) {
+    bgpkt_msg *msg = nullptr;
+    ASSERT_EQ(bgpkt_msg_new_update(nullptr, &msg), BGPKT_OK);
+    ASSERT_NE(msg, nullptr);
+    uint8_t nh[16];
+    memcpy(nh, kNhV6.data(), 16);
+    ASSERT_EQ(bgpkt_update_set_mp_reach6(msg, nh, nullptr, nullptr, 0),
+              BGPKT_OK);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
+    ASSERT_NE(reach, nullptr);
+    EXPECT_EQ(reach->v6_count, 0u);
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpReachV6Empty,
+                                   kUpdateMpReachV6Empty +
+                                       sizeof(kUpdateMpReachV6Empty)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Mp, SetUnreachRaw) {
+    bgpkt_msg *msg = nullptr;
+    ASSERT_EQ(bgpkt_msg_new_update(nullptr, &msg), BGPKT_OK);
+    ASSERT_NE(msg, nullptr);
+    uint8_t nlri[3] = {0xAA, 0xBB, 0xCC};
+    ASSERT_EQ(bgpkt_update_set_mp_unreach_raw(msg, 25, 70, nlri, 3),
+              BGPKT_OK);
+    const bgpkt_mp_unreach *unreach = bgpkt_update_mp_unreach(msg);
+    ASSERT_NE(unreach, nullptr);
+    EXPECT_EQ(unreach->afi, 25);
+    EXPECT_EQ(unreach->safi, 70);
+    ASSERT_NE(unreach->raw, nullptr);
+    EXPECT_EQ(unreach->raw_len, 3u);
+    EXPECT_EQ(unreach->raw[0], 0xAA);
+    /* Decode the encoded message back and compare the raw view. */
+    std::vector<uint8_t> wire = Encode(msg);
+    bgpkt_msg_free(msg);
+    bgpkt_msg *m2 = DecodeOk(wire.data(), wire.size());
+    ASSERT_NE(m2, nullptr);
+    const bgpkt_mp_unreach *u2 = bgpkt_update_mp_unreach(m2);
+    ASSERT_NE(u2, nullptr);
+    EXPECT_EQ(u2->afi, 25);
+    EXPECT_EQ(u2->raw_len, 3u);
+    EXPECT_EQ(u2->raw[0], 0xAA);
+    EXPECT_EQ(u2->raw[2], 0xCC);
+    bgpkt_msg_free(m2);
+}
+
+TEST(Mp, SetDuplicate) {
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    uint8_t nh[4] = {0xC6, 0x33, 0x64, 0x01};
+    bgpkt_prefix p = Prefix4(24, 0xC6, 0x00, 0x71);
+    ASSERT_EQ(bgpkt_update_set_mp_reach(msg, nh, &p, 1), BGPKT_OK);
+    EXPECT_EQ(bgpkt_update_set_mp_reach(msg, nh, &p, 1),
+              BGPKT_ERR_DUPLICATE_ATTRIBUTE);
+    /* The message is unchanged: still exactly the first MP_REACH. */
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpReachV4,
+                                   kUpdateMpReachV4 +
+                                       sizeof(kUpdateMpReachV4)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Mp, SetBadInputs) {
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    uint8_t nh[4] = {0xC6, 0x33, 0x64, 0x01};
+    uint8_t zero[4] = {0, 0, 0, 0};
+    bgpkt_prefix good = Prefix4(24, 0xC6, 0x00, 0x71);
+    bgpkt_prefix bad = Prefix4(24, 0xC6, 0x00, 0x71);
+    bad.addr[3] = 0x01; /* trailing bit for a /24 */
+    EXPECT_EQ(bgpkt_update_set_mp_reach(nullptr, nh, &good, 1),
+              BGPKT_ERR_INVALID);
+    EXPECT_EQ(bgpkt_update_set_mp_reach(msg, nullptr, &good, 1),
+              BGPKT_ERR_INVALID);
+    EXPECT_EQ(bgpkt_update_set_mp_reach(msg, nh, nullptr, 1),
+              BGPKT_ERR_INVALID);
+    EXPECT_EQ(bgpkt_update_set_mp_reach(msg, zero, &good, 1),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+    EXPECT_EQ(bgpkt_update_set_mp_reach(msg, nh, &bad, 1),
+              BGPKT_ERR_BAD_PREFIX);
+    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 1, 1, nh, 4,
+                                            (const uint8_t *)"x", 1),
+              BGPKT_ERR_INVALID);
+    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 2, 1, nh, 4,
+                                            (const uint8_t *)"x", 1),
+              BGPKT_ERR_INVALID);
+    EXPECT_EQ(bgpkt_update_set_mp_unreach_raw(msg, 1, 1,
+                                              (const uint8_t *)"x", 1),
+              BGPKT_ERR_INVALID);
+    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 25, 70, nh, 33,
+                                            (const uint8_t *)"x", 1),
+              BGPKT_ERR_INVALID);
+    /* A failed setter leaves the message unchanged. */
+    EXPECT_EQ(bgpkt_update_mp_reach(msg), nullptr);
+    EXPECT_EQ(bgpkt_update_mp_unreach(msg), nullptr);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Mp, SetOnNonUpdate) {
+    bgpkt_msg *msg = nullptr;
+    uint8_t router[4] = {10, 0, 0, 1};
+    uint8_t nh[4] = {0xC6, 0x33, 0x64, 0x01};
+    bgpkt_prefix p = Prefix4(24, 0xC6, 0x00, 0x71);
+    ASSERT_EQ(bgpkt_msg_new_open(nullptr, 65001, 180, router, &msg),
+              BGPKT_OK);
+    ASSERT_NE(msg, nullptr);
+    EXPECT_EQ(bgpkt_update_set_mp_reach(msg, nh, &p, 1),
+              BGPKT_ERR_INVALID);
+    EXPECT_EQ(bgpkt_update_set_mp_unreach6(msg, nullptr, 0),
+              BGPKT_ERR_INVALID);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Mp, SetReachExtendedLength) {
+    /* 40 IPv6 /48 prefixes: value = 4 + 16 + 1 + 40 * 7 = 301 bytes,
+     * so the extended-length bit must be set automatically. */
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    uint8_t nh[16];
+    memcpy(nh, kNhV6.data(), 16);
+    bgpkt_prefix6 prefixes[40];
+    for (int i = 0; i < 40; i++) {
+        uint8_t a[16] = {0x20, 0x01, 0x0D, 0xB8, 0x00,
+                         (uint8_t)i};
+        prefixes[i] = Prefix6Struct(48, a);
+    }
+    ASSERT_EQ(bgpkt_update_set_mp_reach6(msg, nh, nullptr, prefixes,
+                                         40),
+              BGPKT_OK);
+    const bgpkt_attr *attr = bgpkt_update_find_attr(msg, 14);
+    ASSERT_NE(attr, nullptr);
+    EXPECT_EQ(attr->flags, 0x90);
+    EXPECT_EQ(attr->value_len, 301u);
+    std::vector<uint8_t> wire = Encode(msg);
+    /* The MP_REACH attribute starts at 36: flags 0x90, type 14, then
+     * the 2-byte length 301. */
+    ASSERT_GE(wire.size(), 40u);
+    EXPECT_EQ(wire[36], 0x90);
+    EXPECT_EQ(wire[37], 14);
+    EXPECT_EQ(wire[38], 0x01);
+    EXPECT_EQ(wire[39], 0x2D);
+    bgpkt_msg_free(msg);
+    /* And it decodes back with all 40 prefixes. */
+    bgpkt_msg *m2 = DecodeOk(wire.data(), wire.size());
+    ASSERT_NE(m2, nullptr);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(m2);
+    ASSERT_NE(reach, nullptr);
+    EXPECT_EQ(reach->v6_count, 40u);
+    EXPECT_EQ(reach->v6[39].addr[5], 39);
+    bgpkt_msg_free(m2);
+}
+
+TEST(Mp, SetUnreachExtendedLength) {
+    /* 100 IPv4 /24 prefixes: value = 3 + 100 * 4 = 403 bytes. */
+    bgpkt_msg *msg = nullptr;
+    ASSERT_EQ(bgpkt_msg_new_update(nullptr, &msg), BGPKT_OK);
+    ASSERT_NE(msg, nullptr);
+    bgpkt_prefix prefixes[100];
+    for (int i = 0; i < 100; i++) {
+        /* 192.0.<i>.0/24: the varying octet is the third, the
+         * fourth stays zero for a /24. */
+        prefixes[i] = Prefix4(24, 0xC0, 0x00, (uint8_t)i);
+    }
+    ASSERT_EQ(bgpkt_update_set_mp_unreach(msg, prefixes, 100),
+              BGPKT_OK);
+    const bgpkt_attr *attr = bgpkt_update_find_attr(msg, 15);
+    ASSERT_NE(attr, nullptr);
+    EXPECT_EQ(attr->flags, 0x90);
+    EXPECT_EQ(attr->value_len, 403u);
+    std::vector<uint8_t> wire = Encode(msg);
+    bgpkt_msg_free(msg);
+    bgpkt_msg *m2 = DecodeOk(wire.data(), wire.size());
+    ASSERT_NE(m2, nullptr);
+    const bgpkt_mp_unreach *unreach = bgpkt_update_mp_unreach(m2);
+    ASSERT_NE(unreach, nullptr);
+    EXPECT_EQ(unreach->v4_count, 100u);
+    EXPECT_EQ(unreach->v4[99].addr[2], 99);
+    bgpkt_msg_free(m2);
+}

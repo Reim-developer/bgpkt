@@ -23,6 +23,56 @@ const bgpkt_mp_reach *bgpkt_update_mp_reach(const bgpkt_msg *msg);
 /* MP_UNREACH_NLRI (type 15). Returns NULL when absent. Borrowed. */
 const bgpkt_mp_unreach *bgpkt_update_mp_unreach(const bgpkt_msg *msg);
 
+/* Set MP_REACH_NLRI for IPv4 unicast (AFI 1, SAFI 1): next_hop is 4
+ * bytes, prefixes are IPv4. An empty prefix list is the End-of-RIB
+ * marker. Fails with BGPKT_ERR_DUPLICATE_ATTRIBUTE when MP_REACH is
+ * already present, BGPKT_ERR_BAD_ATTRIBUTE when next_hop is 0.0.0.0,
+ * BGPKT_ERR_BAD_PREFIX for an invalid prefix. The extended-length
+ * bit is set automatically when the value exceeds 255 bytes. */
+bgpkt_error bgpkt_update_set_mp_reach(bgpkt_msg *msg,
+                                      const uint8_t *next_hop,
+                                      const bgpkt_prefix *prefixes,
+                                      size_t count);
+
+/* Set MP_REACH_NLRI for IPv6 unicast (AFI 2, SAFI 1): next_hop is 16
+ * bytes; link_local_next_hop is NULL for a 16-byte next hop or 16
+ * bytes for the 32-byte form (global + link-local). Same errors as
+ * bgpkt_update_set_mp_reach; an all-zero global next hop is
+ * rejected. */
+bgpkt_error bgpkt_update_set_mp_reach6(
+    bgpkt_msg *msg, const uint8_t *next_hop,
+    const uint8_t *link_local_next_hop, const bgpkt_prefix6 *prefixes,
+    size_t count);
+
+/* Set MP_REACH_NLRI for any other AFI/SAFI as raw NLRI bytes: the
+ * NLRI is stored verbatim and never interpreted. next_hop_len is at
+ * most 32. (1, 1) and (2, 1) are rejected: use the typed setters.
+ * Same duplicate error as above. */
+bgpkt_error bgpkt_update_set_mp_reach_raw(bgpkt_msg *msg, uint16_t afi,
+                                          uint8_t safi,
+                                          const uint8_t *next_hop,
+                                          size_t next_hop_len,
+                                          const uint8_t *nlri,
+                                          size_t nlri_len);
+
+/* Set MP_UNREACH_NLRI for IPv4 unicast (AFI 1, SAFI 1). Same errors
+ * as bgpkt_update_set_mp_reach, minus the next-hop rules. */
+bgpkt_error bgpkt_update_set_mp_unreach(bgpkt_msg *msg,
+                                        const bgpkt_prefix *prefixes,
+                                        size_t count);
+
+/* Set MP_UNREACH_NLRI for IPv6 unicast (AFI 2, SAFI 1). */
+bgpkt_error bgpkt_update_set_mp_unreach6(bgpkt_msg *msg,
+                                         const bgpkt_prefix6 *prefixes,
+                                         size_t count);
+
+/* Set MP_UNREACH_NLRI for any other AFI/SAFI as raw NLRI bytes.
+ * (1, 1) and (2, 1) are rejected: use the typed setters. */
+bgpkt_error bgpkt_update_set_mp_unreach_raw(bgpkt_msg *msg, uint16_t afi,
+                                            uint8_t safi,
+                                            const uint8_t *nlri,
+                                            size_t nlri_len);
+
 #ifdef __cplusplus
 }
 #endif

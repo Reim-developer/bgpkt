@@ -159,6 +159,11 @@ void bgpkt_msg_free_segments(bgpkt_msg *msg);
  * BGPKT_ERR_BAD_PREFIX. */
 bgpkt_error bgpkt_prefix_validate(const bgpkt_prefix *prefix);
 
+/* Attribute flags for a builder: set the extended-length bit when
+ * the value needs two length octets (RFC 4271 section 4.3). Decode
+ * keeps wire flags verbatim; only builders normalize. */
+uint8_t bgpkt_attr_flags_for_len(uint8_t flags, size_t len);
+
 /* IPv6 prefix validation: len 0..128 and trailing bits beyond len
  * zero. Returns BGPKT_OK or BGPKT_ERR_BAD_PREFIX. */
 bgpkt_error bgpkt_prefix6_validate(const bgpkt_prefix6 *prefix);

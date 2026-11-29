@@ -404,6 +404,9 @@ bgpkt_error bgpkt_msg_set_mp_raw(bgpkt_msg *msg, int reach, uint16_t afi,
     if (raw_len > 0) {
         copy = bgpkt_alloc_copy_bytes(&msg->alloc, raw, raw_len);
         if (copy == NULL) {
+            /* Roll the header back: a failed setter must not
+             * change the message. */
+            bgpkt_msg_clear_mp(msg, reach);
             return BGPKT_ERR_NOSPACE;
         }
     }
@@ -464,6 +467,13 @@ int bgpkt_msg_mp_has_nlri(const bgpkt_msg *msg, int reach) {
     }
     return msg->mp_unreach_v4_count > 0 ||
            msg->mp_unreach_v6_count > 0 || msg->mp_unreach_raw_len > 0;
+}
+
+uint8_t bgpkt_attr_flags_for_len(uint8_t flags, size_t len) {
+    if (len > 255) {
+        return (uint8_t)(flags | 0x10u);
+    }
+    return flags;
 }
 
 bgpkt_error bgpkt_capability_length_check(uint8_t code, size_t len) {
