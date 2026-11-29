@@ -285,7 +285,8 @@ bgpkt_error bgpkt_update_set_as_path(bgpkt_msg *msg,
         bgpkt_free(&msg->alloc, value);
         return rc;
     }
-    rc = bgpkt_msg_add_attr(msg, 0x40, 2, value, total);
+    rc = bgpkt_msg_add_attr(msg, bgpkt_attr_flags_for_len(0x40, total),
+                            2, value, total);
     bgpkt_free(&msg->alloc, value);
     if (rc != BGPKT_OK) {
         /* Roll the segment view back: the attribute did not land. */

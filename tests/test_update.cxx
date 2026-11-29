@@ -481,3 +481,92 @@ TEST(Update, BuilderKeepaliveAndNotification) {
                                          &msg),
               BGPKT_ERR_INVALID);
 }
+
+TEST(Update, AsPathExtendedLength) {
+    /* Regression: a >255-byte AS_PATH value used to encode with a
+     * 1-byte length (the value truncated mod 256, 402 -> 146) and
+     * failed to re-decode with BGPKT_ERR_BAD_AS_PATH. The setter now
+     * sets the extended-length bit. */
+    bgpkt_msg *msg = nullptr;
+    ASSERT_EQ(bgpkt_msg_new_update(nullptr, &msg), BGPKT_OK);
+    ASSERT_NE(msg, nullptr);
+    EXPECT_EQ(bgpkt_update_set_origin(msg, 0), BGPKT_OK);
+    uint32_t asns[200];
+    for (int i = 0; i < 200; i++) {
+        asns[i] = 65001u + (uint32_t)i;
+    }
+    bgpkt_as_path_segment seg;
+    memset(&seg, 0, sizeof(seg));
+    seg.type = BGPKT_AS_SEQUENCE;
+    seg.asns = asns;
+    seg.count = 200;
+    EXPECT_EQ(bgpkt_update_set_as_path(msg, &seg, 1, 0), BGPKT_OK);
+    const bgpkt_attr *attr = bgpkt_update_find_attr(msg, 2);
+    ASSERT_NE(attr, nullptr);
+    EXPECT_EQ(attr->flags, 0x50);
+    EXPECT_EQ(attr->value_len, 402u);
+    uint8_t *wire = nullptr;
+    size_t wire_len = 0;
+    ASSERT_EQ(bgpkt_encode(msg, nullptr, &wire, &wire_len), BGPKT_OK);
+    ASSERT_NE(wire, nullptr);
+    /* AS_PATH attribute at 27: flags 0x50, type 2, 2-byte length
+     * 402 (0x0192). */
+    ASSERT_GE(wire_len, 31u);
+    EXPECT_EQ(wire[27], 0x50);
+    EXPECT_EQ(wire[28], 2);
+    EXPECT_EQ(wire[29], 0x01);
+    EXPECT_EQ(wire[30], 0x92);
+    bgpkt_msg *m2 = nullptr;
+    bgpkt_decode_error err;
+    memset(&err, 0, sizeof(err));
+    ASSERT_EQ(bgpkt_decode(wire, wire_len, nullptr, &m2, &err),
+              BGPKT_OK)
+        << err.message << " at " << err.offset;
+    ASSERT_NE(m2, nullptr);
+    const bgpkt_as_path *path = bgpkt_update_as_path(m2);
+    ASSERT_NE(path, nullptr);
+    EXPECT_EQ(path->count, 1u);
+    EXPECT_EQ(path->segments[0].count, 200u);
+    EXPECT_EQ(path->segments[0].asns[0], 65001u);
+    EXPECT_EQ(path->segments[0].asns[199], 65200u);
+    free(wire);
+    bgpkt_msg_free(m2);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Update, AsPathExtendedLengthBoundary) {
+    /* 255 is the largest 1-byte length: 254-byte values stay short
+     * form, 256/258-byte values switch to extended form. */
+    struct Case {
+        size_t count;
+        int as4;
+        uint8_t flags;
+    };
+    static const Case cases[] = {
+        {126, 0, 0x40}, /* 2 + 126 * 2 = 254 bytes */
+        {127, 0, 0x50}, /* 2 + 127 * 2 = 256 bytes */
+        {63, 1, 0x40},  /* 2 + 63 * 4 = 254 bytes */
+        {64, 1, 0x50},  /* 2 + 64 * 4 = 258 bytes */
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        bgpkt_msg *msg = nullptr;
+        ASSERT_EQ(bgpkt_msg_new_update(nullptr, &msg), BGPKT_OK);
+        ASSERT_NE(msg, nullptr);
+        uint32_t asns[127];
+        for (size_t i = 0; i < cases[c].count; i++) {
+            asns[i] = 65001u + (uint32_t)i;
+        }
+        bgpkt_as_path_segment seg;
+        memset(&seg, 0, sizeof(seg));
+        seg.type = BGPKT_AS_SEQUENCE;
+        seg.asns = asns;
+        seg.count = cases[c].count;
+        ASSERT_EQ(bgpkt_update_set_as_path(msg, &seg, 1, cases[c].as4),
+                  BGPKT_OK);
+        const bgpkt_attr *attr = bgpkt_update_find_attr(msg, 2);
+        ASSERT_NE(attr, nullptr);
+        EXPECT_EQ(attr->flags, cases[c].flags)
+            << "count=" << cases[c].count << " as4=" << cases[c].as4;
+        bgpkt_msg_free(msg);
+    }
+}
