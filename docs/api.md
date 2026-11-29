@@ -246,11 +246,6 @@ flags verbatim.
 
 ```c
 typedef struct {
-    uint8_t addr[16];
-    uint8_t len; /* 0..128 */
-} bgpkt_prefix6;
-
-typedef struct {
     uint16_t afi;
     uint8_t safi;
     const uint8_t *next_hop;            /* borrowed, NULL when empty */
@@ -260,6 +255,15 @@ typedef struct {
     size_t v4_count;
     const bgpkt_prefix6 *v6;            /* borrowed, NULL when empty */
     size_t v6_count;
+    const bgpkt_vpn4_nlri *vpn4;        /* borrowed, NULL when empty */
+    size_t vpn4_count;
+    const bgpkt_vpn6_nlri *vpn6;        /* borrowed, NULL when empty */
+    size_t vpn6_count;
+    const bgpkt_evpn_route *evpn;       /* borrowed, NULL when empty */
+    size_t evpn_count;
+    size_t evpn_discarded;
+    const bgpkt_flowspec_rule *flowspec; /* borrowed, NULL when empty */
+    size_t flowspec_count;
     const uint8_t *raw;                 /* borrowed, NULL when empty */
     size_t raw_len;
 } bgpkt_mp_reach;
@@ -271,6 +275,15 @@ typedef struct {
     size_t v4_count;
     const bgpkt_prefix6 *v6;
     size_t v6_count;
+    const bgpkt_vpn4_nlri *vpn4;
+    size_t vpn4_count;
+    const bgpkt_vpn6_nlri *vpn6;
+    size_t vpn6_count;
+    const bgpkt_evpn_route *evpn;
+    size_t evpn_count;
+    size_t evpn_discarded;
+    const bgpkt_flowspec_rule *flowspec;
+    size_t flowspec_count;
     const uint8_t *raw;
     size_t raw_len;
 } bgpkt_mp_unreach;
@@ -282,12 +295,18 @@ const bgpkt_mp_unreach *bgpkt_update_mp_unreach(const bgpkt_msg *msg);
 The accessors return `NULL` when the attribute is absent; otherwise
 a borrowed view of the attribute (see the ownership rules).
 
-IPv4 unicast (AFI 1, SAFI 1) and IPv6 unicast (AFI 2, SAFI 1) NLRI
-is parsed fully: `v4` / `v6` hold the prefixes, with the same
-strictness as body NLRI (prefix length, trailing bits). Any other
-AFI/SAFI is carried as validated raw bytes in `raw`: only the
-framing is checked (AFI, SAFI, next-hop length, reserved byte),
-the NLRI bytes are never interpreted and never dropped.
+Exactly one NLRI view is populated, by AFI/SAFI:
+
+- IPv4 unicast (AFI 1, SAFI 1): `v4` / `v4_count`.
+- IPv6 unicast (AFI 2, SAFI 1): `v6` / `v6_count`.
+- VPNv4 (AFI 1, SAFI 128): `vpn4` / `vpn4_count` (see below).
+- VPNv6 (AFI 2, SAFI 128): `vpn6` / `vpn6_count`.
+- EVPN (AFI 25, SAFI 70): `evpn` / `evpn_count`.
+- IPv4 FlowSpec (AFI 1, SAFI 133): `flowspec` / `flowspec_count`.
+- Any other AFI/SAFI: `raw` / `raw_len` — carried as validated
+  raw bytes. Only the framing is checked (AFI, SAFI, next-hop
+  length, reserved byte); the NLRI bytes are never interpreted
+  and never dropped.
 
 MP_REACH next-hop rules (RFC 4760 section 3): IPv4 unicast takes
 a 4, 16 or 32-byte next hop (16/32 is an IPv6 next hop, RFC 8950),
@@ -296,19 +315,346 @@ global address followed by the IPv6 link-local address, exposed
 separately as `link_local_next_hop`. An all-zero next hop is
 rejected, like 0.0.0.0 for NEXT_HOP. The reserved byte after the
 next hop is ignored on receipt and written as 0 by the builders.
+FlowSpec takes a zero-length next hop (it carries none).
 
 The typed setters take IPv4 or IPv6 prefixes; the raw setters take
-verbatim NLRI bytes for any other AFI/SAFI and reject (1, 1) and
-(2, 1) — use the typed setters for those. The raw setters reject
-a next hop longer than 32 bytes: the view stores it inline, and
-no standardized family needs more. An empty prefix list is legal:
-an empty MP_REACH is the End-of-RIB marker, an empty MP_UNREACH
-withdraws nothing.
+verbatim NLRI bytes for any other AFI/SAFI and reject (1, 1),
+(2, 1), (1, 128), (2, 128), (25, 70) and (1, 133) — use the typed
+setters for those. The raw setters reject a next hop longer than
+32 bytes: the view stores it inline, and no standardized family
+needs more. An empty prefix list is legal: an empty MP_REACH is
+the End-of-RIB marker, an empty MP_UNREACH withdraws nothing.
 
 An UPDATE whose MP_REACH carries NLRI must also carry ORIGIN and
 AS_PATH (RFC 4760 section 3); an empty MP_REACH is exempt, and
 MP_UNREACH requires no other attributes. A type-3 NEXT_HOP
 alongside MP_REACH is accepted and ignored, as the RFC directs.
+
+### VPNv4 / VPNv6 (AFI 1/2, SAFI 128, RFC 4364)
+
+```c
+typedef struct {
+    uint32_t label;        /* 0..0xFFFFF */
+    uint8_t traffic_class; /* 0..7 */
+    int bottom_of_stack;   /* nonzero when the S bit is set */
+} bgpkt_mpls_label;
+
+typedef struct {
+    uint16_t type;
+    uint8_t value[6];
+} bgpkt_rd;
+
+typedef struct {
+    const bgpkt_mpls_label *labels; /* borrowed, NULL when empty */
+    size_t label_count;
+    bgpkt_rd rd;
+    bgpkt_prefix prefix;
+} bgpkt_vpn4_nlri;
+
+typedef struct {
+    const bgpkt_mpls_label *labels;
+    size_t label_count;
+    bgpkt_rd rd;
+    bgpkt_prefix6 prefix;
+} bgpkt_vpn6_nlri;
+
+bgpkt_error bgpkt_update_set_mp_reach_vpn4(bgpkt_msg *msg,
+                                           const uint8_t *next_hop,
+                                           const bgpkt_vpn4_nlri *entries,
+                                           size_t count);
+bgpkt_error bgpkt_update_set_mp_reach_vpn6(
+    bgpkt_msg *msg, const uint8_t *next_hop,
+    const uint8_t *link_local_next_hop,
+    const bgpkt_vpn6_nlri *entries, size_t count);
+bgpkt_error bgpkt_update_set_mp_unreach_vpn4(
+    bgpkt_msg *msg, const bgpkt_vpn4_nlri *entries, size_t count);
+bgpkt_error bgpkt_update_set_mp_unreach_vpn6(
+    bgpkt_msg *msg, const bgpkt_vpn6_nlri *entries, size_t count);
+```
+
+Each NLRI entry is an MPLS label stack, a Route Distinguisher and
+a prefix. The RD is opaque: type 0 carries AS(2) + assigned
+number(4), type 1 carries IPv4(4) + assigned number(2), type 2
+carries AS(4) + assigned number(2); other type values are carried
+verbatim, never interpreted. The label stack must be non-empty,
+every label is at most `0xFFFFF`, every traffic class at most 7,
+and the bottom-of-stack bit is set exactly on the last entry.
+The total NLRI length must fit in one byte of bits (at most 255
+bits), so a stack of 10 entries with a /32 prefix is the practical
+limit.
+
+The next hop on the wire is 12 bytes (zero RD + IPv4 address),
+24 bytes (zero RD + IPv6 address) or 48 bytes (zero RD + IPv6
+global + zero RD + IPv6 link-local). The view strips the RDs:
+`next_hop` points at the address (4 or 16 bytes) and
+`link_local_next_hop` points at the link-local address when the
+stored form is 48 bytes. Each RD slot in the next hop must be
+all zero, and a 16-byte next hop is rejected (it is neither of
+the three forms).
+
+A withdraw carries the `0x800000` compatibility field in the
+label position (RFC 8277 section 2.4) instead of a stack, so the
+stored view has no labels (`label_count` is 0). On decode, a
+withdraw whose label field is neither `0x800000` nor `0x000000`
+is walked as an echoed announce-mode stack and the labels are
+discarded — the withdraw identity is RD + prefix only.
+
+### EVPN (AFI 25, SAFI 70, RFC 7432 / RFC 9136 / RFC 9251)
+
+```c
+typedef struct {
+    bgpkt_rd rd;
+    uint8_t esi[10];
+    uint32_t ethernet_tag;
+    bgpkt_mpls_label label;
+} bgpkt_evpn_ead;             /* type 1 */
+
+typedef struct {
+    bgpkt_rd rd;
+    uint8_t esi[10];
+    uint32_t ethernet_tag;
+    uint8_t mac[6];
+    uint8_t ip[16];
+    uint8_t ip_len;           /* 0, 4 or 16 */
+    bgpkt_mpls_label label1;
+    int label2_present;
+    bgpkt_mpls_label label2;
+} bgpkt_evpn_mac_ip;          /* type 2 */
+
+typedef struct {
+    bgpkt_rd rd;
+    uint32_t ethernet_tag;
+    uint8_t originator_ip[16];
+    uint8_t originator_ip_len; /* 4 or 16 */
+} bgpkt_evpn_imet;            /* type 3 */
+
+typedef struct {
+    bgpkt_rd rd;
+    uint8_t esi[10];
+    uint8_t originator_ip[16];
+    uint8_t originator_ip_len; /* 4 or 16 */
+} bgpkt_evpn_es;              /* type 4 */
+
+typedef struct {
+    bgpkt_rd rd;
+    uint8_t esi[10];
+    uint32_t ethernet_tag;
+    uint8_t prefix_addr[16];
+    uint8_t prefix_len;       /* 0..32 (v4) or 0..128 (v6) */
+    int prefix_is_v6;
+    uint8_t gateway[16];
+    uint8_t gateway_len;      /* 4 or 16, same family as prefix */
+    bgpkt_mpls_label label;
+} bgpkt_evpn_ip_prefix;       /* type 5 */
+
+typedef struct {
+    bgpkt_rd rd;
+    uint32_t ethernet_tag;
+    uint8_t source_ip[16];
+    uint8_t source_ip_len;    /* 0 (wildcard), 4 or 16 */
+    uint8_t group_ip[16];
+    uint8_t group_ip_len;     /* 0 (wildcard), 4 or 16 */
+    uint8_t originator_ip[16];
+    uint8_t originator_ip_len; /* 4 or 16 */
+    uint8_t flags;            /* carried verbatim */
+} bgpkt_evpn_smet;            /* type 6 */
+
+typedef struct {
+    uint8_t type;             /* 1..6 */
+    union {
+        bgpkt_evpn_ead ead;
+        bgpkt_evpn_mac_ip mac_ip;
+        bgpkt_evpn_imet imet;
+        bgpkt_evpn_es es;
+        bgpkt_evpn_ip_prefix ip_prefix;
+        bgpkt_evpn_smet smet;
+    } u;
+} bgpkt_evpn_route;
+
+bgpkt_error bgpkt_update_set_mp_reach_evpn(bgpkt_msg *msg,
+                                           const uint8_t *next_hop,
+                                           size_t next_hop_len,
+                                           const bgpkt_evpn_route *routes,
+                                           size_t count);
+bgpkt_error bgpkt_update_set_mp_unreach_evpn(bgpkt_msg *msg,
+                                             const bgpkt_evpn_route *routes,
+                                             size_t count);
+```
+
+All six route types are typed. Type 1: `ethernet_tag ==
+0xFFFFFFFF` is the per-ES route (MAX_ET), any other tag is
+per-EVI; the ESI must be non-zero. Type 2: the ESI may be
+all-zero (single-homed); the MAC length must be 48; the IP is
+absent (`ip_len` 0), IPv4 (4) or IPv6 (16); a second MPLS label
+is present only when `label2_present` is set. Type 3: the IP
+length is 32 or 128 only. Type 4: the ESI must be non-zero; the
+IP length is 32 or 128 only. Type 5: the prefix and the gateway
+are the same family, the prefix length is at most 32 (IPv4) or
+128 (IPv6), and trailing prefix bits are rejected. Type 6: a
+wildcard source with a wildcard group is legal, a wildcard group
+with a non-wildcard source is not; the originator IP has no
+wildcard. EVPN MPLS labels are raw 24-bit values carried
+verbatim — the S bit is not a stack structure here, so it is
+neither validated nor normalized.
+
+Unknown route types (outside 1–6) are discarded per RFC 7606
+section 5.4 and RFC 9136 section 3: they are not an error, they
+do not appear in the view, and `evpn_discarded` counts them.
+Their bytes are still carried in the message and re-encoded
+verbatim. A truncated route, or a malformed recognized route, is
+still an error. The EVPN next hop is 4 or 16 bytes.
+
+Announcement flag profiles for type 6 (RFC 9251 section 9.7)
+are NOT validated: only the structural shape is checked. The
+`flags` byte is carried verbatim, including reserved bits.
+
+### FlowSpec (AFI 1, SAFI 133, RFC 8955)
+
+```c
+typedef struct {
+    int and_bit;
+    int lt;
+    int gt;
+    int eq;
+    uint64_t value;
+} bgpkt_flowspec_numeric;
+
+typedef struct {
+    int and_bit;
+    int not_bit;
+    int match_bit;
+    uint16_t value;
+} bgpkt_flowspec_bitmask;
+
+typedef struct {
+    uint8_t type;             /* 1..13 */
+    uint8_t prefix_addr[16];
+    uint8_t prefix_len;
+    uint8_t prefix_offset;    /* IPv6 offset byte, 0 for IPv4 */
+    int prefix_is_v6;
+    const bgpkt_flowspec_numeric *numeric;
+    size_t numeric_count;
+    const bgpkt_flowspec_bitmask *bitmask;
+    size_t bitmask_count;
+} bgpkt_flowspec_component;
+
+typedef struct {
+    const bgpkt_flowspec_component *components;
+    size_t component_count;
+} bgpkt_flowspec_rule;
+
+bgpkt_error bgpkt_update_set_mp_reach_flowspec(
+    bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count);
+bgpkt_error bgpkt_update_set_mp_unreach_flowspec(
+    bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count);
+```
+
+A rule is an ordered list of components, strictly ascending by
+type code, at most one per type, never empty. Component types:
+1 destination prefix, 2 source prefix, 3 IP protocol, 4 port,
+5 destination port, 6 source port, 7 ICMP type, 8 ICMP code,
+9 TCP flags, 10 packet length, 11 DSCP, 12 fragment, 13 flow
+label. Types 1 and 2 carry a prefix (IPv4: length byte + bytes,
+length at most 32; IPv6 is carried in the view but only IPv4 is
+typed — IPv6 FlowSpec stays raw-carried). Types 3–8, 10, 11, 13
+carry a list of numeric terms; types 9 and 12 carry a list of
+bitmask terms.
+
+A numeric term's `lt`/`gt`/`eq` select the comparison (`==`,
+`<`, `>`, `<=`, `>=`, `<>`; all three set matches every value,
+no bits set is a degenerate term, carried verbatim). A bitmask
+term's `not_bit` inverts the match; `match_bit` set requires
+every set bit in `value` to be present, clear requires any.
+Terms in a list are joined by the `and_bit` of each term after
+the first (set joins with AND, clear with OR); the first term's
+`and_bit` is carried verbatim. On encode the end-of-list bit is
+set on the last term of each list and minimal length codes are
+used (1, 2, 4 or 8 bytes for numeric values; 1 or 2 bytes for
+bitmask values). A rule whose payload exceeds 4095 bytes cannot
+be represented and fails with `BGPKT_ERR_BAD_ATTRIBUTE`.
+
+### Example: VPNv4, EVPN and FlowSpec
+
+Build an UPDATE carrying each family, encode it, decode it back
+and read the typed view. The program below (run against the
+0.3.0 library) prints:
+
+```
+vpn4 wire (72 bytes): ffffffffffffffffffffffffffffffff00480200000031400101004002040201fde9800e230001800c0000000000000000c00002010088000640000c830000fde900000064c63364
+vpn4 view: afi=1 safi=128 nh=192.0.2.1 count=1
+  entry: labels=100,200 rd_type=0 prefix=198.51.100.0/24
+evpn wire (112 bytes): ffffffffffffffffffffffffffffffff00700200000059400101004002040201fde9800e4b00194604c00002010001190000fde90000006400000000000000000009ffffffff003e8102250000fde90000006400000000000000000000000000c83002000000000320c000020a002bc1
+evpn view: afi=25 safi=70 count=2 discarded=0
+  route0: type=1 tag=MAX_ET label=1000
+  route1: type=2 tag=200 mac=02:03 ip=192.0.2.10
+flowspec wire (51 bytes): ffffffffffffffffffffffffffffffff0033020000001c400101004002040201fde9800e0e0001850000080118c63364038106
+flowspec view: afi=1 safi=133 nh_len=0 rules=1
+  rule0: components=2 type0=1 prefix=198.51.100.0/24 type1=3 proto==6
+```
+
+```c
+bgpkt_msg *msg = NULL;
+uint8_t nh4[4] = {192, 0, 2, 1};
+
+/* VPNv4: 198.51.100.0/24, RD 65001:100, labels 100, 200 tc 1. */
+bgpkt_mpls_label labels[2] = {{100, 0, 0}, {200, 1, 1}};
+bgpkt_vpn4_nlri vpn = {0};
+vpn.labels = labels;
+vpn.label_count = 2;
+vpn.rd.type = 0;
+vpn.rd.value[0] = 0xFD; vpn.rd.value[1] = 0xE9;
+vpn.rd.value[5] = 100;
+vpn.prefix.addr[0] = 198; vpn.prefix.addr[1] = 51;
+vpn.prefix.addr[2] = 100; vpn.prefix.addr[3] = 0;
+vpn.prefix.len = 24;
+
+bgpkt_msg_new_update(NULL, &msg);
+bgpkt_update_set_origin(msg, 0);
+bgpkt_update_set_as_path(msg, &seg, 1, 0); /* SEQ [65001] */
+bgpkt_update_set_mp_reach_vpn4(msg, nh4, &vpn, 1);
+```
+
+Each family goes on its own UPDATE (a message carries one
+MP_REACH); the EVPN and FlowSpec blocks below are the same shape
+on a fresh UPDATE:
+
+```c
+/* EVPN: type 1 per-ES (tag MAX_ET) + type 2 MAC/IP. */
+bgpkt_evpn_route evpn[2] = {0};
+evpn[0].type = 1;
+evpn[0].u.ead.rd.type = 0;
+evpn[0].u.ead.rd.value[0] = 0xFD; evpn[0].u.ead.rd.value[1] = 0xE9;
+evpn[0].u.ead.rd.value[5] = 100;
+evpn[0].u.ead.esi[9] = 9;
+evpn[0].u.ead.ethernet_tag = 0xFFFFFFFFu;
+evpn[0].u.ead.label.label = 1000;
+evpn[0].u.ead.label.bottom_of_stack = 1;
+evpn[1].type = 2;
+evpn[1].u.mac_ip.rd.type = 0;
+evpn[1].u.mac_ip.rd.value[0] = 0xFD; evpn[1].u.mac_ip.rd.value[1] = 0xE9;
+evpn[1].u.mac_ip.rd.value[5] = 100;
+evpn[1].u.mac_ip.ethernet_tag = 200;
+evpn[1].u.mac_ip.mac[0] = 0x02; evpn[1].u.mac_ip.mac[5] = 0x03;
+evpn[1].u.mac_ip.ip[0] = 192; evpn[1].u.mac_ip.ip[1] = 0;
+evpn[1].u.mac_ip.ip[2] = 2; evpn[1].u.mac_ip.ip[3] = 10;
+evpn[1].u.mac_ip.ip_len = 4;
+evpn[1].u.mac_ip.label1.label = 700;
+evpn[1].u.mac_ip.label1.bottom_of_stack = 1;
+bgpkt_update_set_mp_reach_evpn(msg, nh4, 4, evpn, 2);
+
+/* FlowSpec: dst 198.51.100.0/24 + proto == 6. */
+bgpkt_flowspec_numeric proto[1] = {{0, 0, 0, 1, 6}};
+bgpkt_flowspec_component comps[2] = {0};
+comps[0].type = 1;
+comps[0].prefix_addr[0] = 198; comps[0].prefix_addr[1] = 51;
+comps[0].prefix_addr[2] = 100; comps[0].prefix_addr[3] = 0;
+comps[0].prefix_len = 24;
+comps[1].type = 3;
+comps[1].numeric = proto;
+comps[1].numeric_count = 1;
+bgpkt_flowspec_rule fs[1] = {{comps, 2}};
+bgpkt_update_set_mp_reach_flowspec(msg, fs, 1);
+```
 
 ## ROUTE-REFRESH
 

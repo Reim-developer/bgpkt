@@ -92,6 +92,31 @@ int main() {
           Vec(kUpdateMpUnreachV6, sizeof(kUpdateMpUnreachV6)));
     Write("update_mp_reach_raw",
           Vec(kUpdateMpReachRaw, sizeof(kUpdateMpReachRaw)));
+    Write("update_mp_reach_vpn4",
+          Vec(kUpdateMpReachVpn4, sizeof(kUpdateMpReachVpn4)));
+    Write("update_mp_reach_vpn6",
+          Vec(kUpdateMpReachVpn6, sizeof(kUpdateMpReachVpn6)));
+    Write("update_mp_unreach_vpn4",
+          Vec(kUpdateMpUnreachVpn4, sizeof(kUpdateMpUnreachVpn4)));
+    Write("update_mp_unreach_vpn6_echoed",
+          Vec(kUpdateMpUnreachVpn6Echoed,
+              sizeof(kUpdateMpUnreachVpn6Echoed)));
+    Write("update_mp_reach_vpn4_trailing",
+          Vec(kUpdateMpReachVpn4TrailingBits,
+              sizeof(kUpdateMpReachVpn4TrailingBits)));
+    Write("update_mp_reach_vpn4_no_bos",
+          Vec(kUpdateMpReachVpn4NoBos,
+              sizeof(kUpdateMpReachVpn4NoBos)));
+    Write("update_mp_reach_evpn",
+          Vec(kUpdateMpReachEvpn, sizeof(kUpdateMpReachEvpn)));
+    Write("update_mp_unreach_evpn",
+          Vec(kUpdateMpUnreachEvpn, sizeof(kUpdateMpUnreachEvpn)));
+    Write("update_mp_reach_flowspec",
+          Vec(kUpdateMpReachFlowspec,
+              sizeof(kUpdateMpReachFlowspec)));
+    Write("update_mp_unreach_flowspec",
+          Vec(kUpdateMpUnreachFlowspec,
+              sizeof(kUpdateMpUnreachFlowspec)));
     Write("update_mp_reach_v6_empty",
           Vec(kUpdateMpReachV6Empty, sizeof(kUpdateMpReachV6Empty)));
     v = Vec(kOpen, sizeof(kOpen));

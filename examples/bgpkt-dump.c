@@ -36,6 +36,210 @@ static void print_hex(const uint8_t *bytes, size_t len) {
     }
 }
 
+static void print_rd(const bgpkt_rd *rd) {
+    printf("%04x", rd->type);
+    print_hex(rd->value, 6);
+}
+
+static void print_label(const bgpkt_mpls_label *label) {
+    printf("%u:%u:%d", label->label, label->traffic_class,
+           label->bottom_of_stack ? 1 : 0);
+}
+
+static void print_vpn4(const bgpkt_vpn4_nlri *e) {
+    size_t i;
+    printf("    mp_nlri vpn4 ");
+    if (e->label_count == 0) {
+        printf("-");
+    } else {
+        for (i = 0; i < e->label_count; i++) {
+            printf("%s", i == 0 ? "" : "+");
+            print_label(&e->labels[i]);
+        }
+    }
+    printf(" rd=");
+    print_rd(&e->rd);
+    printf(" ");
+    print_prefix(&e->prefix);
+    printf("\n");
+}
+
+static void print_vpn6(const bgpkt_vpn6_nlri *e) {
+    size_t i;
+    printf("    mp_nlri vpn6 ");
+    if (e->label_count == 0) {
+        printf("-");
+    } else {
+        for (i = 0; i < e->label_count; i++) {
+            printf("%s", i == 0 ? "" : "+");
+            print_label(&e->labels[i]);
+        }
+    }
+    printf(" rd=");
+    print_rd(&e->rd);
+    printf(" ");
+    print_prefix6(&e->prefix);
+    printf("\n");
+}
+
+static void print_ip(const uint8_t *ip, uint8_t len) {
+    if (len == 4) {
+        printf("%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+    } else if (len == 16) {
+        print_hex(ip, 16);
+    } else {
+        printf("-");
+    }
+}
+
+static void print_evpn(const bgpkt_evpn_route *r) {
+    printf("    mp_nlri evpn type=%u rd=", r->type);
+    switch (r->type) {
+    case 1:
+        print_rd(&r->u.ead.rd);
+        printf(" esi=");
+        print_hex(r->u.ead.esi, 10);
+        if (r->u.ead.ethernet_tag == 0xFFFFFFFFu) {
+            printf(" tag=MAX_ET");
+        } else {
+            printf(" tag=%u", r->u.ead.ethernet_tag);
+        }
+        printf(" label=");
+        print_label(&r->u.ead.label);
+        break;
+    case 2:
+        print_rd(&r->u.mac_ip.rd);
+        printf(" esi=");
+        print_hex(r->u.mac_ip.esi, 10);
+        printf(" tag=%u mac=", r->u.mac_ip.ethernet_tag);
+        print_hex(r->u.mac_ip.mac, 6);
+        printf(" ip=");
+        print_ip(r->u.mac_ip.ip, r->u.mac_ip.ip_len);
+        printf(" label1=");
+        print_label(&r->u.mac_ip.label1);
+        if (r->u.mac_ip.label2_present) {
+            printf(" label2=");
+            print_label(&r->u.mac_ip.label2);
+        }
+        break;
+    case 3:
+        print_rd(&r->u.imet.rd);
+        printf(" tag=%u orig=", r->u.imet.ethernet_tag);
+        print_ip(r->u.imet.originator_ip, r->u.imet.originator_ip_len);
+        break;
+    case 4:
+        print_rd(&r->u.es.rd);
+        printf(" esi=");
+        print_hex(r->u.es.esi, 10);
+        printf(" orig=");
+        print_ip(r->u.es.originator_ip, r->u.es.originator_ip_len);
+        break;
+    case 5:
+        print_rd(&r->u.ip_prefix.rd);
+        printf(" esi=");
+        print_hex(r->u.ip_prefix.esi, 10);
+        printf(" tag=%u pfx=", r->u.ip_prefix.ethernet_tag);
+        if (r->u.ip_prefix.prefix_is_v6) {
+            print_hex(r->u.ip_prefix.prefix_addr, 16);
+        } else {
+            printf("%u.%u.%u.%u", r->u.ip_prefix.prefix_addr[0],
+                   r->u.ip_prefix.prefix_addr[1],
+                   r->u.ip_prefix.prefix_addr[2],
+                   r->u.ip_prefix.prefix_addr[3]);
+        }
+        printf("/%u gw=", r->u.ip_prefix.prefix_len);
+        print_ip(r->u.ip_prefix.gateway, r->u.ip_prefix.gateway_len);
+        printf(" label=");
+        print_label(&r->u.ip_prefix.label);
+        break;
+    case 6:
+        print_rd(&r->u.smet.rd);
+        printf(" tag=%u src=", r->u.smet.ethernet_tag);
+        print_ip(r->u.smet.source_ip, r->u.smet.source_ip_len);
+        printf(" grp=");
+        print_ip(r->u.smet.group_ip, r->u.smet.group_ip_len);
+        printf(" orig=");
+        print_ip(r->u.smet.originator_ip, r->u.smet.originator_ip_len);
+        printf(" flags=%02x", r->u.smet.flags);
+        break;
+    default:
+        printf("?");
+        break;
+    }
+    printf("\n");
+}
+
+static void print_flowspec_rule(const bgpkt_flowspec_rule *rule) {
+    size_t i;
+    size_t j;
+    printf("    mp_nlri flowspec ");
+    for (i = 0; i < rule->component_count; i++) {
+        const bgpkt_flowspec_component *c = &rule->components[i];
+        if (i > 0) {
+            printf(";");
+        }
+        printf("%u:", c->type);
+        if (c->type == 1 || c->type == 2) {
+            if (c->prefix_is_v6) {
+                print_hex(c->prefix_addr, 16);
+                printf("/%u@%u", c->prefix_len, c->prefix_offset);
+            } else {
+                printf("%u.%u.%u.%u/%u", c->prefix_addr[0],
+                       c->prefix_addr[1], c->prefix_addr[2],
+                       c->prefix_addr[3], c->prefix_len);
+            }
+        } else if (c->type == 9 || c->type == 12) {
+            for (j = 0; j < c->bitmask_count; j++) {
+                const bgpkt_flowspec_bitmask *t = &c->bitmask[j];
+                if (j == 0) {
+                    if (t->and_bit) {
+                        printf("&");
+                    }
+                } else {
+                    printf("%s", t->and_bit ? "&" : "|");
+                }
+                if (t->not_bit) {
+                    printf("!");
+                }
+                printf("%s0x%04x", t->match_bit ? "*" : "+",
+                       t->value);
+            }
+        } else {
+            for (j = 0; j < c->numeric_count; j++) {
+                const bgpkt_flowspec_numeric *t = &c->numeric[j];
+                const char *cmp;
+                if (j == 0) {
+                    if (t->and_bit) {
+                        printf("&");
+                    }
+                } else {
+                    printf("%s", t->and_bit ? "&" : "|");
+                }
+                if (t->lt && t->gt && t->eq) {
+                    cmp = "<=>";
+                } else if (t->lt && t->eq) {
+                    cmp = "<=";
+                } else if (t->gt && t->eq) {
+                    cmp = ">=";
+                } else if (t->lt && t->gt) {
+                    cmp = "<>";
+                } else if (t->lt) {
+                    cmp = "<";
+                } else if (t->gt) {
+                    cmp = ">";
+                } else if (t->eq) {
+                    cmp = "=";
+                } else {
+                    cmp = "~";
+                }
+                printf("%s%llu", cmp,
+                       (unsigned long long)t->value);
+            }
+        }
+    }
+    printf("\n");
+}
+
 static void print_as_path(const bgpkt_as_path *path) {
     size_t i;
     size_t j;
@@ -141,6 +345,22 @@ static void dump_update(const bgpkt_msg *msg) {
             print_prefix6(&reach->v6[i]);
             printf("\n");
         }
+        for (i = 0; i < reach->vpn4_count; i++) {
+            print_vpn4(&reach->vpn4[i]);
+        }
+        for (i = 0; i < reach->vpn6_count; i++) {
+            print_vpn6(&reach->vpn6[i]);
+        }
+        for (i = 0; i < reach->evpn_count; i++) {
+            print_evpn(&reach->evpn[i]);
+        }
+        if (reach->evpn_discarded > 0) {
+            printf("    mp_nlri evpn_discarded=%u\n",
+                   (unsigned)reach->evpn_discarded);
+        }
+        for (i = 0; i < reach->flowspec_count; i++) {
+            print_flowspec_rule(&reach->flowspec[i]);
+        }
         if (reach->raw_len > 0) {
             printf("    mp_nlri_raw len=%u value=",
                    (unsigned)reach->raw_len);
@@ -161,6 +381,22 @@ static void dump_update(const bgpkt_msg *msg) {
             printf("    mp_nlri ");
             print_prefix6(&unreach->v6[i]);
             printf("\n");
+        }
+        for (i = 0; i < unreach->vpn4_count; i++) {
+            print_vpn4(&unreach->vpn4[i]);
+        }
+        for (i = 0; i < unreach->vpn6_count; i++) {
+            print_vpn6(&unreach->vpn6[i]);
+        }
+        for (i = 0; i < unreach->evpn_count; i++) {
+            print_evpn(&unreach->evpn[i]);
+        }
+        if (unreach->evpn_discarded > 0) {
+            printf("    mp_nlri evpn_discarded=%u\n",
+                   (unsigned)unreach->evpn_discarded);
+        }
+        for (i = 0; i < unreach->flowspec_count; i++) {
+            print_flowspec_rule(&unreach->flowspec[i]);
         }
         if (unreach->raw_len > 0) {
             printf("    mp_nlri_raw len=%u value=",
