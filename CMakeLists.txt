@@ -39,6 +39,24 @@ if(BGPKT_BUILD_EXAMPLES)
     endif()
 endif()
 
+option(BGPKT_BUILD_BENCHMARK "Build the bgpkt benchmark" ON)
+
+if(BGPKT_BUILD_BENCHMARK)
+    # Decode+encode round-trip throughput on realistic UPDATE
+    # streams. Baseline only: run it from a Release build (see
+    # bench/README.md). Plain ISO C99, so it builds on MSVC too.
+    add_executable(bgpkt-bench bench/bgpkt-bench.c)
+    target_link_libraries(bgpkt-bench PRIVATE bgpkt)
+    if(MSVC)
+        target_compile_options(bgpkt-bench PRIVATE /W4 /WX)
+    else()
+        target_compile_options(bgpkt-bench PRIVATE -Wall -Wextra -Werror)
+    endif()
+    if(MSVC)
+        target_compile_definitions(bgpkt-bench PRIVATE _CRT_SECURE_NO_WARNINGS)
+    endif()
+endif()
+
 option(BGPKT_BUILD_TESTS "Build bgpkt tests" ON)
 
 if(BGPKT_BUILD_TESTS)
