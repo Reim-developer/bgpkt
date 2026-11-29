@@ -40,7 +40,7 @@ sockets, no session, no RIB, no best-path selection: a codec only.
 
 ## What it does not do
 
-MP-BGP NLRI for BGP-LS (AFI 16388, SAFI 71/72), labeled unicast
+MP-BGP NLRI for BGP-LS VPN (AFI 16388, SAFI 72), labeled unicast
 (SAFI 4) and RT-Constrain (AFI 1, SAFI 132) is carried as
 validated raw bytes, not parsed. ORF sections in ROUTE-REFRESH
 (RFC 5291) are rejected, not decoded. Add-Path, sockets,

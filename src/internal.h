@@ -96,6 +96,17 @@ struct bgpkt_msg {
     int has_aggregator;
     uint32_t agg_as;
     uint8_t agg_addr[4];
+    /* BGP-LS Attribute (type 29) typed view, parsed at decode time
+     * and set by bgpkt_update_set_bgpls_attr at build time. The TLV
+     * array points into bgpls_attr_block, one owned copy of the
+     * attribute value bytes. */
+    bgpkt_bgpls_tlv *bgpls_attr_tlvs;
+    size_t bgpls_attr_count;
+    size_t bgpls_attr_cap;
+    size_t bgpls_attr_raw_count;
+    uint8_t *bgpls_attr_block;
+    int has_bgpls_attr;
+    bgpkt_bgpls_attr bgpls_attr_view;
     /* MP_REACH_NLRI (type 14) typed view. next_hop is stored inline
      * (at most 48 bytes inline: 32 for unicast global +
      * link-local, 48 for a VPN next hop with two RDs; a raw
@@ -104,12 +115,16 @@ struct bgpkt_msg {
      * Exactly one of the NLRI lists is populated: v4 for AFI 1 /
      * SAFI 1, v6 for AFI 2 / SAFI 1, vpn4 for AFI 1 / SAFI 128,
      * vpn6 for AFI 2 / SAFI 128, evpn for
-     * AFI 25 / SAFI 70, flowspec for AFI 1 / SAFI 133, raw for any
-     * other AFI/SAFI. Each VPN entry owns its label array; EVPN
-     * routes are self-contained values; each FlowSpec rule owns one
-     * block holding its components and their term arrays.
-     * evpn_discarded counts EVPN routes discarded as unrecognized
-     * types (RFC 7606 section 5.4). */
+     * AFI 25 / SAFI 70, flowspec for AFI 1 / SAFI 133, bgpls for
+     * AFI 16388 / SAFI 71, raw for any other AFI/SAFI. Each VPN
+     * entry owns its label array; EVPN routes are self-contained
+     * values; each FlowSpec rule owns one block holding its
+     * components and their term arrays; each BGP-LS NLRI owns one
+     * block holding its descriptors, their value bytes and their
+     * node sub-TLV arrays. evpn_discarded counts EVPN routes
+     * discarded as unrecognized types (RFC 7606 section 5.4);
+     * bgpls_discarded counts BGP-LS NLRIs discarded for
+     * out-of-order descriptor TLVs (RFC 9552 section 5.2.1). */
     int has_mp_reach;
     uint16_t mp_reach_afi;
     uint8_t mp_reach_safi;
@@ -142,6 +157,12 @@ struct bgpkt_msg {
     size_t mp_reach_flowspec_cap;
     uint8_t **mp_reach_flowspec_blocks;
     size_t mp_reach_flowspec_blocks_cap;
+    bgpkt_bgpls_nlri *mp_reach_bgpls;
+    size_t mp_reach_bgpls_count;
+    size_t mp_reach_bgpls_cap;
+    size_t mp_reach_bgpls_discarded;
+    uint8_t **mp_reach_bgpls_blocks;
+    size_t mp_reach_bgpls_blocks_cap;
     uint8_t *mp_reach_raw;
     size_t mp_reach_raw_len;
     bgpkt_mp_reach mp_reach_view;
@@ -172,6 +193,12 @@ struct bgpkt_msg {
     size_t mp_unreach_flowspec_cap;
     uint8_t **mp_unreach_flowspec_blocks;
     size_t mp_unreach_flowspec_blocks_cap;
+    bgpkt_bgpls_nlri *mp_unreach_bgpls;
+    size_t mp_unreach_bgpls_count;
+    size_t mp_unreach_bgpls_cap;
+    size_t mp_unreach_bgpls_discarded;
+    uint8_t **mp_unreach_bgpls_blocks;
+    size_t mp_unreach_bgpls_blocks_cap;
     uint8_t *mp_unreach_raw;
     size_t mp_unreach_raw_len;
     bgpkt_mp_unreach mp_unreach_view;
@@ -186,14 +213,15 @@ struct bgpkt_msg {
     uint8_t rr_safi;
 };
 
-/* MP NLRI families (RFC 4760/4364/7432/8955/8956). The classifier
- * decides which typed parser/builder owns an (AFI, SAFI) pair;
- * anything else is carried as validated raw bytes. */
+/* MP NLRI families (RFC 4760/4364/7432/8955/8956/9552). The
+ * classifier decides which typed parser/builder owns an (AFI, SAFI)
+ * pair; anything else is carried as validated raw bytes. */
 enum bgpkt_mp_family {
     BGPKT_MP_UNICAST,  /* (1, 1), (2, 1) */
     BGPKT_MP_VPN,      /* (1, 128), (2, 128) */
     BGPKT_MP_EVPN,     /* (25, 70) */
     BGPKT_MP_FLOWSPEC, /* (1, 133), (2, 133) */
+    BGPKT_MP_BGP_LS,   /* (16388, 71) */
     BGPKT_MP_RAW       /* anything else */
 };
 enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi);
@@ -255,6 +283,57 @@ void bgpkt_msg_count_mp_evpn_discarded(bgpkt_msg *msg, int reach);
  * their term arrays are copied into one owned block). */
 bgpkt_error bgpkt_msg_add_mp_flowspec(bgpkt_msg *msg, int reach,
                                       const bgpkt_flowspec_rule *rule);
+/* Append one BGP-LS NLRI (deep copy: the NLRI's descriptors, their
+ * value bytes and their node sub-TLV arrays are copied into one
+ * owned block). */
+bgpkt_error bgpkt_msg_add_mp_bgpls(bgpkt_msg *msg, int reach,
+                                   const bgpkt_bgpls_nlri *nlri);
+/* Count one BGP-LS NLRI discarded for out-of-order descriptor TLVs
+ * (RFC 9552 section 5.2.1). */
+void bgpkt_msg_count_mp_bgpls_discarded(bgpkt_msg *msg, int reach);
+/* Store the parsed BGP-LS Attribute view (deep copy of the TLV
+ * list; the TLV values point into one owned copy of the attribute
+ * value bytes). A second call replaces the view. */
+bgpkt_error bgpkt_msg_set_bgpls_attr(bgpkt_msg *msg,
+                                     const bgpkt_bgpls_tlv *tlvs,
+                                     size_t count, size_t raw_count,
+                                     const uint8_t *value,
+                                     size_t value_len);
+
+/* Drop a previously stored BGP-LS Attribute view (used when the
+ * attribute add that follows the view fails). */
+void bgpkt_msg_clear_bgpls_attr(bgpkt_msg *msg);
+/* BGP-LS codec (bgpls.c): validate one NLRI section (MP_REACH /
+ * MP_UNREACH value bytes after the next-hop/reserved framing) or
+ * one BGP-LS Attribute value and record the typed views. */
+bgpkt_error bgpkt_bgpls_parse_nlri(bgpkt_msg *msg, int reach,
+                                   const uint8_t *v, size_t nlri_start,
+                                   size_t vlen, size_t value_off,
+                                   bgpkt_decode_error *err);
+bgpkt_error bgpkt_bgpls_parse_attr(bgpkt_msg *msg, const uint8_t *v,
+                                   size_t vlen, size_t value_off,
+                                   bgpkt_decode_error *err);
+
+/* Which typed entry list a builder hands to bgpkt_mpf_store. */
+enum mpf_entries {
+    MPF_ENTRIES_VPN4,
+    MPF_ENTRIES_VPN6,
+    MPF_ENTRIES_EVPN,
+    MPF_ENTRIES_FLOWSPEC,
+    MPF_ENTRIES_BGP_LS
+};
+
+/* Store one MP attribute for the typed families (mp_families.c):
+ * fill the typed view first, then the raw attribute bytes. On
+ * failure the view is cleared, so a failed setter leaves the
+ * message unchanged. The caller has already validated and encoded
+ * the value bytes. */
+bgpkt_error bgpkt_mpf_store(bgpkt_msg *msg, int reach, uint8_t type,
+                            const uint8_t *value, size_t total,
+                            uint16_t afi, uint8_t safi,
+                            const uint8_t *nh, size_t nh_len,
+                            int entries_kind, const void *entries,
+                            size_t count);
 bgpkt_error bgpkt_msg_set_mp_raw(bgpkt_msg *msg, int reach, uint16_t afi,
                                  uint8_t safi, const uint8_t *nh,
                                  size_t nh_len, const uint8_t *raw,

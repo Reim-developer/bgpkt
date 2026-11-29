@@ -12,24 +12,16 @@
 
 #include "internal.h"
 
-/* Which typed entry list a builder hands to mpf_store. */
-enum mpf_entries {
-    MPF_ENTRIES_VPN4,
-    MPF_ENTRIES_VPN6,
-    MPF_ENTRIES_EVPN,
-    MPF_ENTRIES_FLOWSPEC
-};
-
 /* Store one MP attribute for the v0.3.0 families: fill the typed
  * view first, then the raw attribute bytes. On failure the view is
  * cleared, so a failed setter leaves the message unchanged. The
  * caller has already validated and encoded the value bytes. */
-static bgpkt_error mpf_store(bgpkt_msg *msg, int reach, uint8_t type,
-                             const uint8_t *value, size_t total,
-                             uint16_t afi, uint8_t safi,
-                             const uint8_t *nh, size_t nh_len,
-                             int entries_kind, const void *entries,
-                             size_t count) {
+bgpkt_error bgpkt_mpf_store(bgpkt_msg *msg, int reach, uint8_t type,
+                            const uint8_t *value, size_t total,
+                            uint16_t afi, uint8_t safi,
+                            const uint8_t *nh, size_t nh_len,
+                            int entries_kind, const void *entries,
+                            size_t count) {
     bgpkt_error rc;
     size_t i;
     rc = bgpkt_msg_set_mp_header(msg, reach, afi, safi, nh, nh_len);
@@ -57,6 +49,11 @@ static bgpkt_error mpf_store(bgpkt_msg *msg, int reach, uint8_t type,
             rc = bgpkt_msg_add_mp_flowspec(
                 msg, reach,
                 &((const bgpkt_flowspec_rule *)entries)[i]);
+            break;
+        case MPF_ENTRIES_BGP_LS:
+            rc = bgpkt_msg_add_mp_bgpls(
+                msg, reach,
+                &((const bgpkt_bgpls_nlri *)entries)[i]);
             break;
         }
         if (rc != BGPKT_OK) {
@@ -255,7 +252,7 @@ bgpkt_error bgpkt_update_set_mp_reach_vpn4(bgpkt_msg *msg,
     for (i = 0; i < count; i++) {
         pos = vpn_put_entry(value, pos, &entries[i], NULL, 0, 0);
     }
-    rc = mpf_store(msg, 1, 14, value, total, 1, 128, nh, 12,
+    rc = bgpkt_mpf_store(msg, 1, 14, value, total, 1, 128, nh, 12,
                    MPF_ENTRIES_VPN4, entries, count);
     bgpkt_free(&msg->alloc, value);
     return rc;
@@ -314,7 +311,7 @@ bgpkt_error bgpkt_update_set_mp_reach_vpn6(
     for (i = 0; i < count; i++) {
         pos = vpn_put_entry(value, pos, NULL, &entries[i], 1, 0);
     }
-    rc = mpf_store(msg, 1, 14, value, total, 2, 128, nh, nh_len,
+    rc = bgpkt_mpf_store(msg, 1, 14, value, total, 2, 128, nh, nh_len,
                    MPF_ENTRIES_VPN6, entries, count);
     bgpkt_free(&msg->alloc, value);
     return rc;
@@ -358,7 +355,7 @@ bgpkt_error bgpkt_update_set_mp_unreach_vpn4(bgpkt_msg *msg,
     for (i = 0; i < count; i++) {
         pos = vpn_put_entry(value, pos, &entries[i], NULL, 0, 1);
     }
-    rc = mpf_store(msg, 0, 15, value, total, 1, 128, NULL, 0,
+    rc = bgpkt_mpf_store(msg, 0, 15, value, total, 1, 128, NULL, 0,
                    MPF_ENTRIES_VPN4, entries, count);
     bgpkt_free(&msg->alloc, value);
     return rc;
@@ -402,7 +399,7 @@ bgpkt_error bgpkt_update_set_mp_unreach_vpn6(bgpkt_msg *msg,
     for (i = 0; i < count; i++) {
         pos = vpn_put_entry(value, pos, NULL, &entries[i], 1, 1);
     }
-    rc = mpf_store(msg, 0, 15, value, total, 2, 128, NULL, 0,
+    rc = bgpkt_mpf_store(msg, 0, 15, value, total, 2, 128, NULL, 0,
                    MPF_ENTRIES_VPN6, entries, count);
     bgpkt_free(&msg->alloc, value);
     return rc;
@@ -702,7 +699,7 @@ bgpkt_error bgpkt_update_set_mp_reach_evpn(bgpkt_msg *msg,
     for (i = 0; i < count; i++) {
         pos = evpn_put_route(value, pos, &routes[i]);
     }
-    rc = mpf_store(msg, 1, 14, value, total, 25, 70, next_hop,
+    rc = bgpkt_mpf_store(msg, 1, 14, value, total, 25, 70, next_hop,
                    next_hop_len, MPF_ENTRIES_EVPN, routes, count);
     bgpkt_free(&msg->alloc, value);
     return rc;
@@ -745,7 +742,7 @@ bgpkt_error bgpkt_update_set_mp_unreach_evpn(bgpkt_msg *msg,
     for (i = 0; i < count; i++) {
         pos = evpn_put_route(value, pos, &routes[i]);
     }
-    rc = mpf_store(msg, 0, 15, value, total, 25, 70, NULL, 0,
+    rc = bgpkt_mpf_store(msg, 0, 15, value, total, 25, 70, NULL, 0,
                    MPF_ENTRIES_EVPN, routes, count);
     bgpkt_free(&msg->alloc, value);
     return rc;
@@ -1060,7 +1057,7 @@ static bgpkt_error flowspec_set_mp(bgpkt_msg *msg, int reach,
     for (i = 0; i < count; i++) {
         pos = flowspec_put_rule(value, pos, &rules[i]);
     }
-    rc = mpf_store(msg, reach, type, value, total, afi, 133, NULL, 0,
+    rc = bgpkt_mpf_store(msg, reach, type, value, total, afi, 133, NULL, 0,
                    MPF_ENTRIES_FLOWSPEC, rules, count);
     bgpkt_free(&msg->alloc, value);
     return rc;

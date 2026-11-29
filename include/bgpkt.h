@@ -18,6 +18,7 @@
 #include "bgpkt/open.h"
 #include "bgpkt/update.h"
 #include "bgpkt/mp.h"
+#include "bgpkt/bgpls.h"
 #include "bgpkt/route_refresh.h"
 
 #endif /* BGPKT_H */

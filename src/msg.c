@@ -61,6 +61,8 @@ void bgpkt_msg_free(bgpkt_msg *msg) {
     bgpkt_msg_free_segments(msg);
     bgpkt_msg_free_mp(msg);
     bgpkt_free(&msg->alloc, msg->notif_data);
+    bgpkt_free(&msg->alloc, msg->bgpls_attr_tlvs);
+    bgpkt_free(&msg->alloc, msg->bgpls_attr_block);
     bgpkt_free(&msg->alloc, msg);
 }
 
@@ -285,6 +287,9 @@ enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi) {
     if ((afi == 1 || afi == 2) && safi == 133) {
         return BGPKT_MP_FLOWSPEC;
     }
+    if (afi == 16388 && safi == 71) {
+        return BGPKT_MP_BGP_LS;
+    }
     return BGPKT_MP_RAW;
 }
 
@@ -361,6 +366,10 @@ static void sync_mp_reach_view(bgpkt_msg *msg) {
     view->flowspec =
         msg->mp_reach_flowspec_count > 0 ? msg->mp_reach_flowspec : NULL;
     view->flowspec_count = msg->mp_reach_flowspec_count;
+    view->bgpls =
+        msg->mp_reach_bgpls_count > 0 ? msg->mp_reach_bgpls : NULL;
+    view->bgpls_count = msg->mp_reach_bgpls_count;
+    view->bgpls_discarded = msg->mp_reach_bgpls_discarded;
     view->raw = msg->mp_reach_raw_len > 0 ? msg->mp_reach_raw : NULL;
     view->raw_len = msg->mp_reach_raw_len;
 }
@@ -387,6 +396,10 @@ static void sync_mp_unreach_view(bgpkt_msg *msg) {
         msg->mp_unreach_flowspec_count > 0 ? msg->mp_unreach_flowspec
                                            : NULL;
     view->flowspec_count = msg->mp_unreach_flowspec_count;
+    view->bgpls =
+        msg->mp_unreach_bgpls_count > 0 ? msg->mp_unreach_bgpls : NULL;
+    view->bgpls_count = msg->mp_unreach_bgpls_count;
+    view->bgpls_discarded = msg->mp_unreach_bgpls_discarded;
     view->raw =
         msg->mp_unreach_raw_len > 0 ? msg->mp_unreach_raw : NULL;
     view->raw_len = msg->mp_unreach_raw_len;
@@ -731,6 +744,233 @@ static void free_flowspec_list(const bgpkt_allocator *alloc,
     bgpkt_free(alloc, list);
 }
 
+/* Append one BGP-LS NLRI (deep copy into one owned block holding
+ * the descriptors, their value bytes, their node sub-TLV arrays,
+ * and the raw payload for unknown NLRI types). */
+bgpkt_error bgpkt_msg_add_mp_bgpls(bgpkt_msg *msg, int reach,
+                                   const bgpkt_bgpls_nlri *nlri) {
+    bgpkt_bgpls_nlri **list;
+    size_t *count;
+    size_t *cap;
+    uint8_t ***blocks;
+    size_t *blocks_cap;
+    size_t i;
+    size_t block_size;
+    uint8_t *block;
+    uint8_t *pos;
+    bgpkt_bgpls_tlv *descriptors;
+    bgpkt_bgpls_nlri *grown;
+    uint8_t **grown_blocks;
+    if (reach) {
+        list = &msg->mp_reach_bgpls;
+        count = &msg->mp_reach_bgpls_count;
+        cap = &msg->mp_reach_bgpls_cap;
+        blocks = &msg->mp_reach_bgpls_blocks;
+        blocks_cap = &msg->mp_reach_bgpls_blocks_cap;
+    } else {
+        list = &msg->mp_unreach_bgpls;
+        count = &msg->mp_unreach_bgpls_count;
+        cap = &msg->mp_unreach_bgpls_cap;
+        blocks = &msg->mp_unreach_bgpls_blocks;
+        blocks_cap = &msg->mp_unreach_bgpls_blocks_cap;
+    }
+    /* Block layout: the descriptors array, then each descriptor's
+     * value bytes, then each node container's sub-TLV array, then
+     * the raw payload for unknown NLRI types. Sub-TLV values point
+     * into the copied descriptor value bytes, so they need no
+     * separate copy. Sub-TLV arrays are aligned to a pointer
+     * boundary: value bytes have arbitrary lengths. */
+    block_size = nlri->descriptor_count * sizeof(*descriptors);
+    for (i = 0; i < nlri->descriptor_count; i++) {
+        block_size += nlri->descriptors[i].value_len;
+        if (nlri->descriptors[i].sub_tlv_count > 0) {
+            block_size = (block_size + sizeof(void *) - 1) &
+                         ~(sizeof(void *) - 1);
+            block_size += nlri->descriptors[i].sub_tlv_count *
+                          sizeof(bgpkt_bgpls_tlv);
+        }
+    }
+    block_size += nlri->raw_len;
+    block = (uint8_t *)bgpkt_alloc(
+        &msg->alloc, block_size == 0 ? 1 : block_size);
+    if (block == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    descriptors = (bgpkt_bgpls_tlv *)block;
+    pos = block + nlri->descriptor_count * sizeof(*descriptors);
+    for (i = 0; i < nlri->descriptor_count; i++) {
+        const bgpkt_bgpls_tlv *src = &nlri->descriptors[i];
+        size_t j;
+        descriptors[i] = *src;
+        if (src->value_len > 0) {
+            memcpy(pos, src->value, src->value_len);
+            descriptors[i].value = pos;
+            pos += src->value_len;
+        } else {
+            descriptors[i].value = NULL;
+        }
+        if (src->sub_tlv_count > 0) {
+            bgpkt_bgpls_tlv *subs;
+            uintptr_t aligned = ((uintptr_t)pos + sizeof(void *) - 1) &
+                                ~(uintptr_t)(sizeof(void *) - 1);
+            pos = (uint8_t *)aligned;
+            subs = (bgpkt_bgpls_tlv *)pos;
+            pos += src->sub_tlv_count * sizeof(bgpkt_bgpls_tlv);
+            for (j = 0; j < src->sub_tlv_count; j++) {
+                subs[j] = src->sub_tlvs[j];
+                /* The sub-TLV value is a slice of the descriptor
+                 * value: re-point it into the copied bytes. */
+                if (src->sub_tlvs[j].value != NULL) {
+                    subs[j].value =
+                        descriptors[i].value +
+                        (size_t)(src->sub_tlvs[j].value - src->value);
+                }
+                subs[j].sub_tlvs = NULL;
+                subs[j].sub_tlv_count = 0;
+                subs[j].raw_sub_tlv_count = 0;
+            }
+            descriptors[i].sub_tlvs = subs;
+        } else {
+            descriptors[i].sub_tlvs = NULL;
+        }
+    }
+    if (*count == *cap) {
+        size_t next = *cap == 0 ? 4 : *cap * 2;
+        grown = (bgpkt_bgpls_nlri *)bgpkt_realloc(
+            &msg->alloc, *list, next * sizeof(*grown));
+        if (grown == NULL) {
+            bgpkt_free(&msg->alloc, block);
+            return BGPKT_ERR_NOSPACE;
+        }
+        *list = grown;
+        *cap = next;
+    }
+    if (*count == *blocks_cap) {
+        size_t next = *blocks_cap == 0 ? 4 : *blocks_cap * 2;
+        grown_blocks = (uint8_t **)bgpkt_realloc(
+            &msg->alloc, *blocks, next * sizeof(*grown_blocks));
+        if (grown_blocks == NULL) {
+            bgpkt_free(&msg->alloc, block);
+            return BGPKT_ERR_NOSPACE;
+        }
+        *blocks = grown_blocks;
+        *blocks_cap = next;
+    }
+    (*list)[*count].type = nlri->type;
+    (*list)[*count].protocol_id = nlri->protocol_id;
+    (*list)[*count].identifier = nlri->identifier;
+    (*list)[*count].descriptors =
+        nlri->descriptor_count > 0 ? descriptors : NULL;
+    (*list)[*count].descriptor_count = nlri->descriptor_count;
+    (*list)[*count].raw_descriptor_count = nlri->raw_descriptor_count;
+    if (nlri->raw_len > 0) {
+        memcpy(pos, nlri->raw, nlri->raw_len);
+        (*list)[*count].raw = pos;
+        pos += nlri->raw_len;
+    } else {
+        (*list)[*count].raw = NULL;
+    }
+    (*list)[*count].raw_len = nlri->raw_len;
+    (*blocks)[*count] = block;
+    (*count)++;
+    if (reach) {
+        sync_mp_reach_view(msg);
+    } else {
+        sync_mp_unreach_view(msg);
+    }
+    return BGPKT_OK;
+}
+
+void bgpkt_msg_count_mp_bgpls_discarded(bgpkt_msg *msg, int reach) {
+    if (reach) {
+        msg->mp_reach_bgpls_discarded++;
+        sync_mp_reach_view(msg);
+    } else {
+        msg->mp_unreach_bgpls_discarded++;
+        sync_mp_unreach_view(msg);
+    }
+}
+
+/* Store the parsed BGP-LS Attribute view: one owned copy of the
+ * attribute value bytes plus the TLV array pointing into it. */
+bgpkt_error bgpkt_msg_set_bgpls_attr(bgpkt_msg *msg,
+                                     const bgpkt_bgpls_tlv *tlvs,
+                                     size_t count, size_t raw_count,
+                                     const uint8_t *value,
+                                     size_t value_len) {
+    uint8_t *block = NULL;
+    bgpkt_bgpls_tlv *grown = NULL;
+    size_t i;
+    if (count > 0 && (tlvs == NULL || value == NULL)) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (value_len > 0) {
+        block = bgpkt_alloc_copy_bytes(&msg->alloc, value, value_len);
+        if (block == NULL) {
+            return BGPKT_ERR_NOSPACE;
+        }
+    }
+    if (count > 0) {
+        grown = (bgpkt_bgpls_tlv *)bgpkt_alloc(
+            &msg->alloc, count * sizeof(*grown));
+        if (grown == NULL) {
+            bgpkt_free(&msg->alloc, block);
+            return BGPKT_ERR_NOSPACE;
+        }
+        for (i = 0; i < count; i++) {
+            grown[i] = tlvs[i];
+            if (tlvs[i].value != NULL) {
+                grown[i].value =
+                    block + (size_t)(tlvs[i].value - value);
+            }
+            grown[i].sub_tlvs = NULL;
+            grown[i].sub_tlv_count = 0;
+            grown[i].raw_sub_tlv_count = 0;
+        }
+    }
+    bgpkt_free(&msg->alloc, msg->bgpls_attr_tlvs);
+    bgpkt_free(&msg->alloc, msg->bgpls_attr_block);
+    msg->bgpls_attr_tlvs = grown;
+    msg->bgpls_attr_count = count;
+    msg->bgpls_attr_cap = count;
+    msg->bgpls_attr_raw_count = raw_count;
+    msg->bgpls_attr_block = block;
+    msg->has_bgpls_attr = 1;
+    msg->bgpls_attr_view.tlvs = count > 0 ? grown : NULL;
+    msg->bgpls_attr_view.tlv_count = count;
+    msg->bgpls_attr_view.raw_tlv_count = raw_count;
+    return BGPKT_OK;
+}
+
+void bgpkt_msg_clear_bgpls_attr(bgpkt_msg *msg) {
+    if (msg == NULL || !msg->has_bgpls_attr) {
+        return;
+    }
+    bgpkt_free(&msg->alloc, msg->bgpls_attr_tlvs);
+    bgpkt_free(&msg->alloc, msg->bgpls_attr_block);
+    msg->bgpls_attr_tlvs = NULL;
+    msg->bgpls_attr_count = 0;
+    msg->bgpls_attr_cap = 0;
+    msg->bgpls_attr_raw_count = 0;
+    msg->bgpls_attr_block = NULL;
+    msg->has_bgpls_attr = 0;
+    msg->bgpls_attr_view.tlvs = NULL;
+    msg->bgpls_attr_view.tlv_count = 0;
+    msg->bgpls_attr_view.raw_tlv_count = 0;
+}
+
+/* Free one BGP-LS NLRI list and every NLRI's owned block. */
+static void free_bgpls_list(const bgpkt_allocator *alloc,
+                            bgpkt_bgpls_nlri *list, size_t count,
+                            uint8_t **blocks) {
+    size_t i;
+    for (i = 0; i < count; i++) {
+        bgpkt_free(alloc, blocks[i]);
+    }
+    bgpkt_free(alloc, blocks);
+    bgpkt_free(alloc, list);
+}
+
 void bgpkt_msg_count_mp_evpn_discarded(bgpkt_msg *msg, int reach) {
     if (reach) {
         msg->mp_reach_evpn_discarded++;
@@ -798,6 +1038,9 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         free_flowspec_list(&msg->alloc, msg->mp_reach_flowspec,
                            msg->mp_reach_flowspec_count,
                            msg->mp_reach_flowspec_blocks);
+        free_bgpls_list(&msg->alloc, msg->mp_reach_bgpls,
+                        msg->mp_reach_bgpls_count,
+                        msg->mp_reach_bgpls_blocks);
         bgpkt_free(&msg->alloc, msg->mp_reach_raw);
         bgpkt_free(&msg->alloc, msg->mp_reach_nh_heap);
         msg->mp_reach_v4 = NULL;
@@ -821,6 +1064,12 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         msg->mp_reach_flowspec_cap = 0;
         msg->mp_reach_flowspec_blocks = NULL;
         msg->mp_reach_flowspec_blocks_cap = 0;
+        msg->mp_reach_bgpls = NULL;
+        msg->mp_reach_bgpls_count = 0;
+        msg->mp_reach_bgpls_cap = 0;
+        msg->mp_reach_bgpls_discarded = 0;
+        msg->mp_reach_bgpls_blocks = NULL;
+        msg->mp_reach_bgpls_blocks_cap = 0;
         msg->mp_reach_raw = NULL;
         msg->mp_reach_raw_len = 0;
         msg->mp_reach_nh_heap = NULL;
@@ -837,6 +1086,9 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         free_flowspec_list(&msg->alloc, msg->mp_unreach_flowspec,
                            msg->mp_unreach_flowspec_count,
                            msg->mp_unreach_flowspec_blocks);
+        free_bgpls_list(&msg->alloc, msg->mp_unreach_bgpls,
+                        msg->mp_unreach_bgpls_count,
+                        msg->mp_unreach_bgpls_blocks);
         bgpkt_free(&msg->alloc, msg->mp_unreach_raw);
         msg->mp_unreach_v4 = NULL;
         msg->mp_unreach_v4_count = 0;
@@ -859,6 +1111,12 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         msg->mp_unreach_flowspec_cap = 0;
         msg->mp_unreach_flowspec_blocks = NULL;
         msg->mp_unreach_flowspec_blocks_cap = 0;
+        msg->mp_unreach_bgpls = NULL;
+        msg->mp_unreach_bgpls_count = 0;
+        msg->mp_unreach_bgpls_cap = 0;
+        msg->mp_unreach_bgpls_discarded = 0;
+        msg->mp_unreach_bgpls_blocks = NULL;
+        msg->mp_unreach_bgpls_blocks_cap = 0;
         msg->mp_unreach_raw = NULL;
         msg->mp_unreach_raw_len = 0;
         msg->has_mp_unreach = 0;
@@ -880,6 +1138,8 @@ int bgpkt_msg_mp_has_nlri(const bgpkt_msg *msg, int reach) {
                msg->mp_reach_evpn_count > 0 ||
                msg->mp_reach_evpn_discarded > 0 ||
                msg->mp_reach_flowspec_count > 0 ||
+               msg->mp_reach_bgpls_count > 0 ||
+               msg->mp_reach_bgpls_discarded > 0 ||
                msg->mp_reach_raw_len > 0;
     }
     return msg->mp_unreach_v4_count > 0 ||
@@ -889,6 +1149,8 @@ int bgpkt_msg_mp_has_nlri(const bgpkt_msg *msg, int reach) {
            msg->mp_unreach_evpn_count > 0 ||
            msg->mp_unreach_evpn_discarded > 0 ||
            msg->mp_unreach_flowspec_count > 0 ||
+           msg->mp_unreach_bgpls_count > 0 ||
+           msg->mp_unreach_bgpls_discarded > 0 ||
            msg->mp_unreach_raw_len > 0;
 }
 
@@ -915,7 +1177,8 @@ bgpkt_error bgpkt_capability_length_check(uint8_t code, size_t len) {
 }
 
 int bgpkt_attr_is_typed(uint8_t type) {
-    return (type >= 1 && type <= 7) || type == 14 || type == 15;
+    return (type >= 1 && type <= 7) || type == 14 || type == 15 ||
+           type == 29;
 }
 
 uint8_t bgpkt_attr_expected_flags(uint8_t type) {
@@ -936,6 +1199,7 @@ uint8_t bgpkt_attr_expected_flags(uint8_t type) {
         return 0xC0;
     case 14: /* MP_REACH_NLRI: optional non-transitive (RFC 4760 3) */
     case 15: /* MP_UNREACH_NLRI: optional non-transitive (RFC 4760 4) */
+    case 29: /* BGP-LS Attribute: optional non-transitive (RFC 9552) */
         return 0x80;
     default:
         return 0x00;

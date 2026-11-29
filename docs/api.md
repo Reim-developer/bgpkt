@@ -311,6 +311,9 @@ Exactly one NLRI view is populated, by AFI/SAFI:
 - IPv4 FlowSpec (AFI 1, SAFI 133): `flowspec` / `flowspec_count`.
 - IPv6 FlowSpec (AFI 2, SAFI 133): `flowspec` / `flowspec_count`
   (RFC 8956; prefix components carry an offset byte).
+- BGP-LS (AFI 16388, SAFI 71): `bgpls` / `bgpls_count` (see
+  below); `bgpls_discarded` counts NLRIs dropped for out-of-order
+  descriptor TLVs.
 - Any other AFI/SAFI: `raw` / `raw_len` — carried as validated
   raw bytes. Only the framing is checked (AFI, SAFI, next-hop
   length, reserved byte); the NLRI bytes are never interpreted
@@ -324,11 +327,12 @@ separately as `link_local_next_hop`. An all-zero next hop is
 rejected, like 0.0.0.0 for NEXT_HOP. The reserved byte after the
 next hop is ignored on receipt and written as 0 by the builders.
 FlowSpec takes a zero-length next hop (it carries none).
+BGP-LS takes a 4, 16 or 32-byte next hop.
 
 The typed setters take IPv4 or IPv6 prefixes; the raw setters take
 verbatim NLRI bytes for any other AFI/SAFI and reject (1, 1),
-(2, 1), (1, 128), (2, 128), (25, 70), (1, 133) and (2, 133) — use
-the typed setters for those. The raw setters accept a next hop up to the
+(2, 1), (1, 128), (2, 128), (25, 70), (1, 133), (2, 133) and
+(16388, 71) — use the typed setters for those. The raw setters accept a next hop up to the
 255-byte wire cap (the view stores up to 48 bytes inline and
 heap-allocates past that). An empty prefix list is legal: an
 empty MP_REACH is the End-of-RIB marker, an empty MP_UNREACH
@@ -588,6 +592,96 @@ set on the last term of each list and minimal length codes are
 used (1, 2, 4 or 8 bytes for numeric values; 1 or 2 bytes for
 bitmask values). A rule whose payload exceeds 4095 bytes cannot
 be represented and fails with `BGPKT_ERR_BAD_ATTRIBUTE`.
+
+### BGP-LS (AFI 16388, SAFI 71, RFC 9552)
+
+```c
+typedef struct {
+    uint16_t type;
+    const uint8_t *value;
+    size_t value_len;
+    const bgpkt_bgpls_tlv *sub_tlvs;  /* 256/257 containers only */
+    size_t sub_tlv_count;
+    size_t raw_sub_tlv_count;
+} bgpkt_bgpls_tlv;
+
+typedef struct {
+    uint16_t type;             /* 1..4 known, other values opaque */
+    uint8_t protocol_id;
+    uint64_t identifier;
+    const bgpkt_bgpls_tlv *descriptors;
+    size_t descriptor_count;
+    size_t raw_descriptor_count;
+    const uint8_t *raw;        /* unknown types only */
+    size_t raw_len;
+} bgpkt_bgpls_nlri;
+
+typedef struct {
+    const bgpkt_bgpls_tlv *tlvs;
+    size_t tlv_count;
+    size_t raw_tlv_count;
+} bgpkt_bgpls_attr;
+
+bgpkt_error bgpkt_update_set_mp_reach_bgpls(
+    bgpkt_msg *msg, const uint8_t *next_hop, size_t next_hop_len,
+    const bgpkt_bgpls_nlri *nlris, size_t count);
+bgpkt_error bgpkt_update_set_mp_unreach_bgpls(
+    bgpkt_msg *msg, const bgpkt_bgpls_nlri *nlris, size_t count);
+bgpkt_error bgpkt_update_set_bgpls_attr(
+    bgpkt_msg *msg, const bgpkt_bgpls_tlv *tlvs, size_t count);
+const bgpkt_bgpls_attr *bgpkt_msg_bgpls_attr(const bgpkt_msg *msg);
+```
+
+A BGP-LS NLRI is a type (1 Node, 2 Link, 3 IPv4 Topology Prefix,
+4 IPv6 Topology Prefix) plus a 9-byte header (protocol ID + 8-byte
+instance identifier) and a list of descriptor TLVs. Descriptor
+TLVs must be in canonical ascending order (type, then length,
+then value bytes; RFC 9552 section 5.2.1): a decoded NLRI whose
+descriptors are out of order is dropped and counted in
+`bgpls_discarded`, never an error. Unknown NLRI types are carried
+verbatim in `raw` with no validation beyond framing.
+
+Typed descriptor TLVs (RFC 9552 section 5.2): 256 Local Node
+Descriptors and 257 Remote Node Descriptors (containers whose
+sub-TLVs are 512 AS, 513 BGP-LS Identifier, 514 OSPF Area-ID,
+515 IGP Router-ID, 516 BGP Router-ID, 517 Member ASN), 258 Link
+Local/Remote Identifiers, 259 IPv4 Interface Address, 260 IPv4
+Neighbor Address, 261 IPv6 Interface Address, 262 IPv6 Neighbor
+Address, 263 Multi-Topology Identifier, 264 OSPF Route Type,
+265 IP Reachability Information. Any other descriptor TLV is
+carried verbatim and counted in `raw_descriptor_count`; unknown
+sub-TLVs inside a container are counted in `raw_sub_tlv_count`.
+
+Typed BGP-LS Attribute TLVs (path attribute type 29, RFC 9552
+section 5.3; flags must be optional, 0x80): 1024 Node Flag Bits,
+1025 Node Name, 1026 IS-IS Area Identifier, 1028 IPv4 Router-ID
+of Local Node, 1029 IPv6 Router-ID of Local Node, 1030 IPv4
+Router-ID of Remote Node, 1031 IPv6 Router-ID of Remote Node,
+1088 Administrative Group, 1089 Maximum Link Bandwidth, 1090
+Maximum Reservable Link Bandwidth, 1091 Unreserved Bandwidth,
+1092 TE Default Metric, 1093 Link Protection Type, 1094 MPLS
+Protocol Mask, 1095 IGP Metric, 1096 Shared Risk Link Group,
+1097 Opaque Link Attribute, 1098 Link Name, 1152 IGP Flags,
+1153 IGP Route Tag, 1154 IGP Extended Route Tag, 1155 Prefix
+Metric, 1156 OSPF Forwarding Address, 1157 Opaque Prefix
+Attribute. Any other attribute TLV is carried verbatim and
+counted in `raw_tlv_count`. The attribute value is validated for
+framing only (RFC 9552 section 8.2.2): the accessors
+`bgpkt_bgpls_tlv_u8`, `bgpkt_bgpls_tlv_u16` and
+`bgpkt_bgpls_tlv_u32` read a scalar of the exact expected length
+and report `BGPKT_ERR_BAD_ATTRIBUTE` otherwise.
+
+Decoding is lenient about value lengths (RFC 9552 section 8.2.2):
+a known TLV with the wrong length is carried verbatim, never
+rejected. The one exception is the IP Reachability prefix (265),
+which is validated like every other prefix in this codec: the
+length byte plus the minimal address bytes, no trailing bits
+(32 bits maximum in an IPv4 Topology Prefix NLRI, 128 elsewhere).
+Builders are strict: they reject wrong-length known TLVs,
+out-of-order descriptors and sub-TLVs, and malformed 265
+prefixes. A node container's value is encoded from its sub-TLV
+list, which is authoritative for builders. BGP-LS VPN
+(SAFI 72) stays raw-carried.
 
 ### Example: VPNv4, EVPN and FlowSpec
 

@@ -275,6 +275,54 @@ typedef struct bgpkt_flowspec_rule {
     size_t component_count;
 } bgpkt_flowspec_rule;
 
+/* One BGP-LS TLV (RFC 9552 section 5.1: type code + 2-byte length +
+ * value). value is borrowed from the message. A TLV is used for NLRI
+ * descriptors, node-descriptor sub-TLVs and BGP-LS Attribute
+ * (type 29) TLVs alike. sub_tlvs is populated only for node
+ * descriptor containers (256 Local Node Descriptors, 257 Remote
+ * Node Descriptors): the sub-TLVs parsed out of value, in wire
+ * order. raw_sub_tlv_count counts sub-TLVs of unknown type inside
+ * the container, carried verbatim. */
+typedef struct bgpkt_bgpls_tlv {
+    uint16_t type;
+    const uint8_t *value;
+    size_t value_len;
+    const struct bgpkt_bgpls_tlv *sub_tlvs;
+    size_t sub_tlv_count;
+    size_t raw_sub_tlv_count;
+} bgpkt_bgpls_tlv;
+
+/* One BGP-LS NLRI (AFI 16388, SAFI 71, RFC 9552 section 5.2). For
+ * the four known types (1 Node, 2 Link, 3 IPv4 Topology Prefix,
+ * 4 IPv6 Topology Prefix) the payload is a 1-byte protocol ID, an
+ * 8-byte instance identifier, then descriptor TLVs in canonical
+ * ascending order (type, then length, then value bytes; RFC 9552
+ * section 5.2.1). descriptors and raw_descriptor_count are borrowed
+ * from the message; raw_descriptor_count counts descriptors of
+ * unknown type, carried verbatim. Any other NLRI type is opaque:
+ * raw/raw_len hold the payload verbatim, protocol_id and identifier
+ * are 0 and descriptors is NULL. */
+typedef struct bgpkt_bgpls_nlri {
+    uint16_t type;
+    uint8_t protocol_id;
+    uint64_t identifier;
+    const bgpkt_bgpls_tlv *descriptors;
+    size_t descriptor_count;
+    size_t raw_descriptor_count;
+    const uint8_t *raw;
+    size_t raw_len;
+} bgpkt_bgpls_nlri;
+
+/* The BGP-LS Attribute (path attribute type 29, RFC 9552
+ * section 5.3) as a parsed TLV list, in wire order. tlvs is
+ * borrowed from the message; raw_tlv_count counts TLVs of unknown
+ * type, carried verbatim. */
+typedef struct bgpkt_bgpls_attr {
+    const bgpkt_bgpls_tlv *tlvs;
+    size_t tlv_count;
+    size_t raw_tlv_count;
+} bgpkt_bgpls_attr;
+
 /* AS_PATH segment types (RFC 4271 5.1.2). */
 #define BGPKT_AS_SET 1
 #define BGPKT_AS_SEQUENCE 2
@@ -335,6 +383,7 @@ typedef struct bgpkt_attr {
  * evpn/evpn_count when afi is 25 and safi is 70 (RFC 7432),
  * flowspec/flowspec_count when afi is 1 and safi is 133
  * (RFC 8955) or afi is 2 and safi is 133 (RFC 8956),
+ * bgpls/bgpls_count when afi is 16388 and safi is 71 (RFC 9552),
  * raw/raw_len for any validated bytes, never dropped). For VPN the stored next hop is
  * 12, 24 or 48 bytes (RD + address, RD + address + RD + link-local);
  * next_hop points past the RD at the address (4 or 16 bytes) and
@@ -342,6 +391,9 @@ typedef struct bgpkt_attr {
  * stored form is 48 bytes. evpn_discarded counts EVPN routes
  * discarded as unrecognized types (RFC 7606 section 5.4, RFC 9136
  * section 3); their bytes are still carried in the message and
+ * re-encoded verbatim. bgpls_discarded counts BGP-LS NLRIs
+ * discarded for out-of-order descriptor TLVs (RFC 9552
+ * section 5.2.1); their bytes are likewise carried and
  * re-encoded verbatim. */
 typedef struct bgpkt_mp_reach {
     uint16_t afi;
@@ -362,6 +414,9 @@ typedef struct bgpkt_mp_reach {
     size_t evpn_discarded;
     const bgpkt_flowspec_rule *flowspec;
     size_t flowspec_count;
+    const bgpkt_bgpls_nlri *bgpls;
+    size_t bgpls_count;
+    size_t bgpls_discarded;
     const uint8_t *raw;
     size_t raw_len;
 } bgpkt_mp_reach;
@@ -384,6 +439,9 @@ typedef struct bgpkt_mp_unreach {
     size_t evpn_discarded;
     const bgpkt_flowspec_rule *flowspec;
     size_t flowspec_count;
+    const bgpkt_bgpls_nlri *bgpls;
+    size_t bgpls_count;
+    size_t bgpls_discarded;
     const uint8_t *raw;
     size_t raw_len;
 } bgpkt_mp_unreach;

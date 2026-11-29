@@ -353,6 +353,56 @@ static void dump_flowspec(FILE *out, const bgpkt_flowspec_rule *rules,
     fprintf(out, "]");
 }
 
+/* One BGP-LS descriptor TLV: a node container (256/257) prints
+ * its sub-TLVs, every other descriptor prints its raw value
+ * bytes. */
+static void dump_bgpls_tlv(FILE *out, const bgpkt_bgpls_tlv *t) {
+    size_t j;
+    fprintf(out, "%u:", t->type);
+    if (t->type == 256 || t->type == 257) {
+        fprintf(out, "[");
+        for (j = 0; j < t->sub_tlv_count; j++) {
+            if (j > 0) {
+                fprintf(out, ",");
+            }
+            fprintf(out, "%u:", t->sub_tlvs[j].type);
+            print_hex(out, t->sub_tlvs[j].value,
+                      t->sub_tlvs[j].value_len);
+        }
+        fprintf(out, "]");
+    } else {
+        print_hex(out, t->value, t->value_len);
+    }
+}
+
+static void dump_bgpls(FILE *out, const bgpkt_bgpls_nlri *nlris,
+                       size_t count) {
+    size_t i;
+    fprintf(out, " bgpls=[");
+    for (i = 0; i < count; i++) {
+        const bgpkt_bgpls_nlri *n = &nlris[i];
+        size_t j;
+        if (i > 0) {
+            fprintf(out, ",");
+        }
+        if (n->type >= 1 && n->type <= 4) {
+            fprintf(out, "%u:%u:%llu:[", n->type, n->protocol_id,
+                    (unsigned long long)n->identifier);
+            for (j = 0; j < n->descriptor_count; j++) {
+                if (j > 0) {
+                    fprintf(out, ",");
+                }
+                dump_bgpls_tlv(out, &n->descriptors[j]);
+            }
+            fprintf(out, "]");
+        } else {
+            fprintf(out, "%u:raw:", n->type);
+            print_hex(out, n->raw, n->raw_len);
+        }
+    }
+    fprintf(out, "]");
+}
+
 static void dump_mp_reach(FILE *out, const bgpkt_msg *msg) {
     const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
     size_t i;
@@ -402,6 +452,7 @@ static void dump_mp_reach(FILE *out, const bgpkt_msg *msg) {
     dump_vpn6(out, reach->vpn6, reach->vpn6_count);
     dump_evpn(out, reach->evpn, reach->evpn_count);
     dump_flowspec(out, reach->flowspec, reach->flowspec_count);
+    dump_bgpls(out, reach->bgpls, reach->bgpls_count);
     fprintf(out, " raw=");
     if (reach->raw_len > 0) {
         print_hex(out, reach->raw, reach->raw_len);
@@ -439,6 +490,7 @@ static void dump_mp_unreach(FILE *out, const bgpkt_msg *msg) {
     dump_vpn6(out, unreach->vpn6, unreach->vpn6_count);
     dump_evpn(out, unreach->evpn, unreach->evpn_count);
     dump_flowspec(out, unreach->flowspec, unreach->flowspec_count);
+    dump_bgpls(out, unreach->bgpls, unreach->bgpls_count);
     fprintf(out, " raw=");
     if (unreach->raw_len > 0) {
         print_hex(out, unreach->raw, unreach->raw_len);

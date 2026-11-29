@@ -1365,6 +1365,15 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
                         "not 0",
                         (unsigned)nh_len);
         }
+    } else if (family == BGPKT_MP_BGP_LS) {
+        /* BGP-LS (RFC 9552 section 5.2): 4, 16 or 32 bytes, same
+         * as a plain NLRI next hop. */
+        if (nh_len != 4 && nh_len != 16 && nh_len != 32) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 3,
+                        "MP_REACH_NLRI BGP-LS next-hop length %u is "
+                        "not 4, 16 or 32",
+                        (unsigned)nh_len);
+        }
     } else {
         /* EVPN next hop (same as the oracle): 4 or 16 bytes. */
         if (nh_len != 4 && nh_len != 16) {
@@ -1405,6 +1414,10 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
         return flowspec_parse_nlri(msg, 1, v, nlri_start, vlen,
                                    afi == 2, value_off, err);
     }
+    if (family == BGPKT_MP_BGP_LS) {
+        return bgpkt_bgpls_parse_nlri(msg, 1, v, nlri_start, vlen,
+                                     value_off, err);
+    }
     return decode_mp_nlri(msg, 1, v, nlri_start, vlen, family, afi,
                           value_off, err);
 }
@@ -1444,6 +1457,10 @@ static bgpkt_error decode_mp_unreach(bgpkt_msg *msg, const uint8_t *v,
     if (family == BGPKT_MP_FLOWSPEC) {
         return flowspec_parse_nlri(msg, 0, v, 3, vlen, afi == 2,
                                    value_off, err);
+    }
+    if (family == BGPKT_MP_BGP_LS) {
+        return bgpkt_bgpls_parse_nlri(msg, 0, v, 3, vlen, value_off,
+                                     err);
     }
     return decode_mp_nlri(msg, 0, v, 3, vlen, family, afi, value_off,
                           err);
@@ -1526,6 +1543,8 @@ static bgpkt_error decode_typed_attr(bgpkt_msg *msg, uint8_t type,
         return decode_mp_reach(msg, v, vlen, value_off, err);
     case 15: /* MP_UNREACH_NLRI */
         return decode_mp_unreach(msg, v, vlen, value_off, err);
+    case 29: /* BGP-LS Attribute */
+        return bgpkt_bgpls_parse_attr(msg, v, vlen, value_off, err);
     default:
         return fail(err, BGPKT_ERR_INVALID, value_off,
                     "internal error: untyped attribute in typed path");

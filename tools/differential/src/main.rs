@@ -8,9 +8,10 @@
 // MP_REACH_NLRI / MP_UNREACH_NLRI print typed for IPv4/IPv6 unicast
 // (next hop as dotted-decimal when 4 bytes, else 32 lowercase hex
 // digits; IPv6 prefixes the same way), VPNv4/VPNv6 (label stacks,
-// RD, prefix), EVPN (route types 1-6), and IPv4 FlowSpec. Any other
-// AFI/SAFI is parsed typed by the oracle (BGP-LS, labeled unicast,
-// RT-Constrain, IPv6 FlowSpec) or rejected, so those vectors live in
+// RD, prefix), EVPN (route types 1-6), IPv4/IPv6 FlowSpec, and
+// BGP-LS (NLRI type, protocol ID, identifier, descriptor TLVs).
+// Any other AFI/SAFI is parsed typed by the oracle (labeled
+// unicast, RT-Constrain) or rejected, so those vectors live in
 // vectors_lenient.txt, not vectors.txt.
 use bytes::Bytes;
 use rustbgpd_wire::{Capability, Message, PathAttribute, decode_message};
@@ -352,6 +353,57 @@ fn dump_flowspec(rules: &[rustbgpd_wire::flowspec::FlowSpecRule]) -> String {
     format!("[{}]", out.join(","))
 }
 
+/* One BGP-LS descriptor TLV: a node container (256/257) prints its
+ * sub-TLVs, every other descriptor prints its raw value bytes. */
+fn dump_bgpls_tlv(t: &rustbgpd_wire::bgpls::BgpLsTlv) -> String {
+    if t.type_code == 256 || t.type_code == 257 {
+        let mut subs: Vec<String> = Vec::new();
+        let mut pos = 0;
+        let v = &t.value;
+        while pos + 4 <= v.len() {
+            let code = u16::from_be_bytes([v[pos], v[pos + 1]]);
+            let len = u16::from_be_bytes([v[pos + 2], v[pos + 3]]) as usize;
+            if pos + 4 + len > v.len() {
+                break;
+            }
+            subs.push(format!("{}:{}", code, hex(&v[pos + 4..pos + 4 + len])));
+            pos += 4 + len;
+        }
+        format!("{}:[{}]", t.type_code, subs.join(","))
+    } else {
+        format!("{}:{}", t.type_code, hex(&t.value))
+    }
+}
+
+fn dump_bgpls(routes: &[rustbgpd_wire::bgpls::BgpLsNlri]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for n in routes {
+        match n.descriptor_tlvs() {
+            Ok(Some(tlvs)) => {
+                let descs: Vec<String> =
+                    tlvs.iter().map(dump_bgpls_tlv).collect();
+                parts.push(format!(
+                    "{}:{}:{}:[{}]",
+                    n.nlri_type.as_u16(),
+                    n.protocol_id().unwrap_or(0),
+                    n.identifier().unwrap_or(0),
+                    descs.join(",")
+                ));
+            }
+            /* Unknown NLRI type (or an unparseable descriptor list,
+             * which decode already rejects): opaque payload. */
+            _ => {
+                parts.push(format!(
+                    "{}:raw:{}",
+                    n.nlri_type.as_u16(),
+                    hex(&n.payload)
+                ));
+            }
+        }
+    }
+    format!("[{}]", parts.join(","))
+}
+
 fn dump_attrs(attrs: &[PathAttribute]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for attr in attrs {
@@ -403,8 +455,9 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
                 let (vpn4, vpn6) = dump_vpn_entries(&mp.vpn_announced);
                 let evpn = dump_evpn(&mp.evpn_announced);
                 let flowspec = dump_flowspec(&mp.flowspec_announced);
+                let bgpls = dump_bgpls(&mp.bgpls_announced);
                 parts.push(format!(
-                    "14:mp_reach=afi={} safi={} nh={} ll={} v4={} v6={} vpn4={} vpn6={} evpn={} flowspec={} raw=-",
+                    "14:mp_reach=afi={} safi={} nh={} ll={} v4={} v6={} vpn4={} vpn6={} evpn={} flowspec={} bgpls={} raw=-",
                     mp.afi as u16,
                     mp.safi as u8,
                     fmt_ip(&mp.next_hop),
@@ -414,7 +467,8 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
                     vpn4,
                     vpn6,
                     evpn,
-                    flowspec
+                    flowspec,
+                    bgpls
                 ));
             }
             PathAttribute::MpUnreachNlri(mp) => {
@@ -422,8 +476,9 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
                 let (vpn4, vpn6) = dump_vpn_entries(&mp.vpn_withdrawn);
                 let evpn = dump_evpn(&mp.evpn_withdrawn);
                 let flowspec = dump_flowspec(&mp.flowspec_withdrawn);
+                let bgpls = dump_bgpls(&mp.bgpls_withdrawn);
                 parts.push(format!(
-                    "15:mp_unreach=afi={} safi={} v4={} v6={} vpn4={} vpn6={} evpn={} flowspec={} raw=-",
+                    "15:mp_unreach=afi={} safi={} v4={} v6={} vpn4={} vpn6={} evpn={} flowspec={} bgpls={} raw=-",
                     mp.afi as u16,
                     mp.safi as u8,
                     v4,
@@ -431,7 +486,8 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
                     vpn4,
                     vpn6,
                     evpn,
-                    flowspec
+                    flowspec,
+                    bgpls
                 ));
             }
             PathAttribute::Communities(values) => {
