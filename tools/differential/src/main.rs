@@ -7,9 +7,11 @@
 // the vector.
 // MP_REACH_NLRI / MP_UNREACH_NLRI print typed for IPv4/IPv6 unicast
 // (next hop as dotted-decimal when 4 bytes, else 32 lowercase hex
-// digits; IPv6 prefixes the same way). Any other AFI/SAFI is parsed
-// typed by the oracle (EVPN, VPN, FlowSpec, BGP-LS) or rejected, so
-// those vectors live in vectors_lenient.txt, not vectors.txt.
+// digits; IPv6 prefixes the same way), VPNv4/VPNv6 (label stacks,
+// RD, prefix), EVPN (route types 1-6), and IPv4 FlowSpec. Any other
+// AFI/SAFI is parsed typed by the oracle (BGP-LS, labeled unicast,
+// RT-Constrain, IPv6 FlowSpec) or rejected, so those vectors live in
+// vectors_lenient.txt, not vectors.txt.
 use bytes::Bytes;
 use rustbgpd_wire::{Capability, Message, PathAttribute, decode_message};
 use std::env;
@@ -93,6 +95,263 @@ fn dump_prefixes(prefixes: &[rustbgpd_wire::Ipv4Prefix]) -> String {
     format!("[{}]", parts.join(","))
 }
 
+fn dump_rd(rd: &rustbgpd_wire::evpn::RouteDistinguisher) -> String {
+    hex(&rd.0)
+}
+
+fn dump_tag(tag: &rustbgpd_wire::evpn::EthernetTagId) -> String {
+    if tag.is_max_et() {
+        "MAX_ET".to_string()
+    } else {
+        format!("{}", tag.0)
+    }
+}
+
+fn dump_label(label: &rustbgpd_wire::evpn::MplsLabel) -> String {
+    format!("{:06x}", label.value())
+}
+
+fn dump_opt_ip(ip: &Option<std::net::IpAddr>) -> String {
+    match ip {
+        None => "-".to_string(),
+        Some(a) => fmt_ip(a),
+    }
+}
+
+fn dump_vpn_entries(
+    entries: &[rustbgpd_wire::vpn::VpnNlriEntry],
+) -> (String, String) {
+    let mut v4: Vec<String> = Vec::new();
+    let mut v6: Vec<String> = Vec::new();
+    for e in entries {
+        let labels: Vec<String> = e
+            .nlri
+            .labels
+            .iter()
+            .map(|l| {
+                format!(
+                    "{}:{}:{}",
+                    l.label,
+                    l.traffic_class,
+                    if l.bottom_of_stack { 1 } else { 0 }
+                )
+            })
+            .collect();
+        let labels = if labels.is_empty() {
+            "-".to_string()
+        } else {
+            labels.join("+")
+        };
+        let rd = hex(&e.nlri.route_distinguisher.0);
+        match &e.nlri.prefix {
+            rustbgpd_wire::vpn::VpnPrefix::V4 { addr, len } => {
+                v4.push(format!("{labels} rd={rd} {addr}/{len}"));
+            }
+            rustbgpd_wire::vpn::VpnPrefix::V6 { addr, len } => {
+                v6.push(format!(
+                    "{labels} rd={rd} {}/{len}",
+                    hex16(&addr.octets())
+                ));
+            }
+        }
+    }
+    (format!("[{}]", v4.join(",")), format!("[{}]", v6.join(",")))
+}
+
+fn dump_evpn(routes: &[rustbgpd_wire::evpn::EvpnRoute]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for r in routes {
+        use rustbgpd_wire::evpn::EvpnRoute::*;
+        match r {
+            EadPerEs(e) => parts.push(format!(
+                "1:ead rd={} esi={} tag={} label={}",
+                dump_rd(&e.rd),
+                hex(&e.esi.0),
+                dump_tag(&e.ethernet_tag),
+                dump_label(&e.label)
+            )),
+            EadPerEvi(e) => parts.push(format!(
+                "1:ead rd={} esi={} tag={} label={}",
+                dump_rd(&e.rd),
+                hex(&e.esi.0),
+                dump_tag(&e.ethernet_tag),
+                dump_label(&e.label)
+            )),
+            MacIp(m) => parts.push(format!(
+                "2:macip rd={} esi={} tag={} mac={} ip={} label1={} label2={}",
+                dump_rd(&m.rd),
+                hex(&m.esi.0),
+                dump_tag(&m.ethernet_tag),
+                hex(&m.mac.0),
+                dump_opt_ip(&m.ip),
+                dump_label(&m.label1),
+                match &m.label2 {
+                    None => "-".to_string(),
+                    Some(l) => dump_label(l),
+                }
+            )),
+            Imet(m) => parts.push(format!(
+                "3:imet rd={} tag={} orig={}",
+                dump_rd(&m.rd),
+                dump_tag(&m.ethernet_tag),
+                fmt_ip(&m.originator_ip)
+            )),
+            Es(e) => parts.push(format!(
+                "4:es rd={} esi={} orig={}",
+                dump_rd(&e.rd),
+                hex(&e.esi.0),
+                fmt_ip(&e.originator_ip)
+            )),
+            IpPrefix(p) => {
+                let pfx = match &p.prefix {
+                    rustbgpd_wire::evpn::EvpnIpPrefixValue::V4(v) => {
+                        format!("{}/{}", v.addr, v.len)
+                    }
+                    rustbgpd_wire::evpn::EvpnIpPrefixValue::V6(v) => {
+                        format!("{}/{}", hex16(&v.addr.octets()), v.len)
+                    }
+                };
+                parts.push(format!(
+                    "5:ipprefix rd={} esi={} tag={} pfx={} gw={} label={}",
+                    dump_rd(&p.rd),
+                    hex(&p.esi.0),
+                    dump_tag(&p.ethernet_tag),
+                    pfx,
+                    fmt_ip(&p.gateway),
+                    dump_label(&p.label)
+                ));
+            }
+            Smet(s) => parts.push(format!(
+                "6:smet rd={} tag={} src={} grp={} orig={} flags={:02x}",
+                dump_rd(&s.rd),
+                dump_tag(&s.ethernet_tag),
+                dump_opt_ip(&s.source_ip),
+                dump_opt_ip(&s.group_ip),
+                fmt_ip(&s.originator_ip),
+                s.flags
+            )),
+            _ => parts.push("UNHANDLED".to_string()),
+        }
+    }
+    format!("[{}]", parts.join(","))
+}
+
+fn dump_numeric(ops: &[rustbgpd_wire::flowspec::NumericMatch]) -> String {
+    let mut s = String::new();
+    for (i, t) in ops.iter().enumerate() {
+        if i == 0 {
+            if t.and_bit {
+                s.push('&');
+            }
+        } else {
+            s.push(if t.and_bit { '&' } else { '|' });
+        }
+        let cmp = match (t.lt, t.gt, t.eq) {
+            (true, true, true) => "<=>",
+            (true, false, true) => "<=",
+            (false, true, true) => ">=",
+            (true, true, false) => "<>",
+            (true, false, false) => "<",
+            (false, true, false) => ">",
+            (false, false, true) => "=",
+            _ => "~",
+        };
+        s.push_str(cmp);
+        s.push_str(&t.value.to_string());
+    }
+    s
+}
+
+fn dump_bitmask(ops: &[rustbgpd_wire::flowspec::BitmaskMatch]) -> String {
+    let mut s = String::new();
+    for (i, t) in ops.iter().enumerate() {
+        if i == 0 {
+            if t.and_bit {
+                s.push('&');
+            }
+        } else {
+            s.push(if t.and_bit { '&' } else { '|' });
+        }
+        if t.not_bit {
+            s.push('!');
+        }
+        s.push(if t.match_bit { '*' } else { '+' });
+        s.push_str(&format!("0x{:04x}", t.value));
+    }
+    s
+}
+
+fn dump_flowspec(rules: &[rustbgpd_wire::flowspec::FlowSpecRule]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for rule in rules {
+        let mut comps: Vec<String> = Vec::new();
+        for c in &rule.components {
+            use rustbgpd_wire::flowspec::FlowSpecComponent::*;
+            match c {
+                DestinationPrefix(p) | SourcePrefix(p) => {
+                    let code = c.type_code();
+                    match p {
+                        rustbgpd_wire::flowspec::FlowSpecPrefix::V4(
+                            v,
+                        ) => {
+                            comps.push(format!(
+                                "{code}:{}/{}",
+                                v.addr, v.len
+                            ));
+                        }
+                        rustbgpd_wire::flowspec::FlowSpecPrefix::V6(
+                            v,
+                        ) => {
+                            comps.push(format!(
+                                "{code}:{}/{}@{}",
+                                hex16(&v.prefix.addr.octets()),
+                                v.prefix.len,
+                                v.offset
+                            ));
+                        }
+                    }
+                }
+                IpProtocol(ops) => {
+                    comps.push(format!("3:{}", dump_numeric(ops)));
+                }
+                Port(ops) => {
+                    comps.push(format!("4:{}", dump_numeric(ops)));
+                }
+                DestinationPort(ops) => {
+                    comps.push(format!("5:{}", dump_numeric(ops)));
+                }
+                SourcePort(ops) => {
+                    comps.push(format!("6:{}", dump_numeric(ops)));
+                }
+                IcmpType(ops) => {
+                    comps.push(format!("7:{}", dump_numeric(ops)));
+                }
+                IcmpCode(ops) => {
+                    comps.push(format!("8:{}", dump_numeric(ops)));
+                }
+                TcpFlags(ops) => {
+                    comps.push(format!("9:{}", dump_bitmask(ops)));
+                }
+                PacketLength(ops) => {
+                    comps.push(format!("10:{}", dump_numeric(ops)));
+                }
+                Dscp(ops) => {
+                    comps.push(format!("11:{}", dump_numeric(ops)));
+                }
+                Fragment(ops) => {
+                    comps.push(format!("12:{}", dump_bitmask(ops)));
+                }
+                FlowLabel(ops) => {
+                    comps.push(format!("13:{}", dump_numeric(ops)));
+                }
+                _ => comps.push("UNHANDLED".to_string()),
+            }
+        }
+        out.push(comps.join(";"));
+    }
+    format!("[{}]", out.join(","))
+}
+
 fn dump_attrs(attrs: &[PathAttribute]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for attr in attrs {
@@ -141,21 +400,38 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
             }
             PathAttribute::MpReachNlri(mp) => {
                 let (v4, v6) = dump_mp_prefixes(&mp.announced);
+                let (vpn4, vpn6) = dump_vpn_entries(&mp.vpn_announced);
+                let evpn = dump_evpn(&mp.evpn_announced);
+                let flowspec = dump_flowspec(&mp.flowspec_announced);
                 parts.push(format!(
-                    "14:mp_reach=afi={} safi={} nh={} ll={} v4={} v6={} raw=-",
+                    "14:mp_reach=afi={} safi={} nh={} ll={} v4={} v6={} vpn4={} vpn6={} evpn={} flowspec={} raw=-",
                     mp.afi as u16,
                     mp.safi as u8,
                     fmt_ip(&mp.next_hop),
                     fmt_link_local(&mp.link_local_next_hop),
                     v4,
-                    v6
+                    v6,
+                    vpn4,
+                    vpn6,
+                    evpn,
+                    flowspec
                 ));
             }
             PathAttribute::MpUnreachNlri(mp) => {
                 let (v4, v6) = dump_mp_prefixes(&mp.withdrawn);
+                let (vpn4, vpn6) = dump_vpn_entries(&mp.vpn_withdrawn);
+                let evpn = dump_evpn(&mp.evpn_withdrawn);
+                let flowspec = dump_flowspec(&mp.flowspec_withdrawn);
                 parts.push(format!(
-                    "15:mp_unreach=afi={} safi={} v4={} v6={} raw=-",
-                    mp.afi as u16, mp.safi as u8, v4, v6
+                    "15:mp_unreach=afi={} safi={} v4={} v6={} vpn4={} vpn6={} evpn={} flowspec={} raw=-",
+                    mp.afi as u16,
+                    mp.safi as u8,
+                    v4,
+                    v6,
+                    vpn4,
+                    vpn6,
+                    evpn,
+                    flowspec
                 ));
             }
             PathAttribute::Communities(values) => {

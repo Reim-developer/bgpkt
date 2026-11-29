@@ -53,6 +53,306 @@ static void dump_prefix6(FILE *out, const bgpkt_prefix6 *p) {
     fprintf(out, "/%u", p->len);
 }
 
+/* Print a Route Distinguisher as 16 lowercase hex digits (type +
+ * value, the raw 8 bytes). */
+static void dump_rd(FILE *out, const bgpkt_rd *rd) {
+    fprintf(out, "%04x", rd->type);
+    print_hex(out, rd->value, 6);
+}
+
+/* Print an MPLS label entry as the raw 24-bit value (label[20] |
+ * TC[3] | S[1]) in 6 lowercase hex digits. */
+static void dump_mpls_label(FILE *out, const bgpkt_mpls_label *label) {
+    uint32_t raw = ((label->label & 0xFFFFFu) << 4) |
+                   ((label->traffic_class & 7u) << 1) |
+                   (label->bottom_of_stack ? 1u : 0u);
+    fprintf(out, "%06x", raw);
+}
+
+/* Print an Ethernet Tag: decimal, or MAX_ET for 0xFFFFFFFF. */
+static void dump_tag(FILE *out, uint32_t tag) {
+    if (tag == 0xFFFFFFFFu) {
+        fprintf(out, "MAX_ET");
+    } else {
+        fprintf(out, "%u", tag);
+    }
+}
+
+/* Print an optional IP address: "-" when len is 0, dotted-decimal
+ * for 4 bytes, 32 hex digits for 16. */
+static void dump_ip(FILE *out, const uint8_t *addr, size_t len) {
+    if (len == 0) {
+        fprintf(out, "-");
+    } else if (len == 4) {
+        fprintf(out, "%u.%u.%u.%u", addr[0], addr[1], addr[2], addr[3]);
+    } else {
+        print_hex(out, addr, 16);
+    }
+}
+
+static void dump_vpn4(FILE *out, const bgpkt_vpn4_nlri *entries,
+                      size_t count) {
+    size_t i;
+    size_t j;
+    fprintf(out, " vpn4=[");
+    for (i = 0; i < count; i++) {
+        if (i > 0) {
+            fprintf(out, ",");
+        }
+        if (entries[i].label_count == 0) {
+            fprintf(out, "-");
+        } else {
+            for (j = 0; j < entries[i].label_count; j++) {
+                const bgpkt_mpls_label *l = &entries[i].labels[j];
+                if (j > 0) {
+                    fprintf(out, "+");
+                }
+                fprintf(out, "%u:%u:%u", l->label, l->traffic_class,
+                        l->bottom_of_stack ? 1 : 0);
+            }
+        }
+        fprintf(out, " rd=");
+        dump_rd(out, &entries[i].rd);
+        fprintf(out, " %u.%u.%u.%u/%u", entries[i].prefix.addr[0],
+                entries[i].prefix.addr[1], entries[i].prefix.addr[2],
+                entries[i].prefix.addr[3], entries[i].prefix.len);
+    }
+    fprintf(out, "]");
+}
+
+static void dump_vpn6(FILE *out, const bgpkt_vpn6_nlri *entries,
+                      size_t count) {
+    size_t i;
+    size_t j;
+    fprintf(out, " vpn6=[");
+    for (i = 0; i < count; i++) {
+        if (i > 0) {
+            fprintf(out, ",");
+        }
+        if (entries[i].label_count == 0) {
+            fprintf(out, "-");
+        } else {
+            for (j = 0; j < entries[i].label_count; j++) {
+                const bgpkt_mpls_label *l = &entries[i].labels[j];
+                if (j > 0) {
+                    fprintf(out, "+");
+                }
+                fprintf(out, "%u:%u:%u", l->label, l->traffic_class,
+                        l->bottom_of_stack ? 1 : 0);
+            }
+        }
+        fprintf(out, " rd=");
+        dump_rd(out, &entries[i].rd);
+        fprintf(out, " ");
+        dump_prefix6(out, &entries[i].prefix);
+    }
+    fprintf(out, "]");
+}
+
+static void dump_evpn(FILE *out, const bgpkt_evpn_route *routes,
+                      size_t count) {
+    size_t i;
+    fprintf(out, " evpn=[");
+    for (i = 0; i < count; i++) {
+        const bgpkt_evpn_route *r = &routes[i];
+        if (i > 0) {
+            fprintf(out, ",");
+        }
+        switch (r->type) {
+        case 1:
+            fprintf(out, "1:ead rd=");
+            dump_rd(out, &r->u.ead.rd);
+            fprintf(out, " esi=");
+            print_hex(out, r->u.ead.esi, 10);
+            fprintf(out, " tag=");
+            dump_tag(out, r->u.ead.ethernet_tag);
+            fprintf(out, " label=");
+            dump_mpls_label(out, &r->u.ead.label);
+            break;
+        case 2:
+            fprintf(out, "2:macip rd=");
+            dump_rd(out, &r->u.mac_ip.rd);
+            fprintf(out, " esi=");
+            print_hex(out, r->u.mac_ip.esi, 10);
+            fprintf(out, " tag=");
+            dump_tag(out, r->u.mac_ip.ethernet_tag);
+            fprintf(out, " mac=");
+            print_hex(out, r->u.mac_ip.mac, 6);
+            fprintf(out, " ip=");
+            dump_ip(out, r->u.mac_ip.ip, r->u.mac_ip.ip_len);
+            fprintf(out, " label1=");
+            dump_mpls_label(out, &r->u.mac_ip.label1);
+            fprintf(out, " label2=");
+            if (r->u.mac_ip.label2_present) {
+                dump_mpls_label(out, &r->u.mac_ip.label2);
+            } else {
+                fprintf(out, "-");
+            }
+            break;
+        case 3:
+            fprintf(out, "3:imet rd=");
+            dump_rd(out, &r->u.imet.rd);
+            fprintf(out, " tag=");
+            dump_tag(out, r->u.imet.ethernet_tag);
+            fprintf(out, " orig=");
+            dump_ip(out, r->u.imet.originator_ip,
+                    r->u.imet.originator_ip_len);
+            break;
+        case 4:
+            fprintf(out, "4:es rd=");
+            dump_rd(out, &r->u.es.rd);
+            fprintf(out, " esi=");
+            print_hex(out, r->u.es.esi, 10);
+            fprintf(out, " orig=");
+            dump_ip(out, r->u.es.originator_ip,
+                    r->u.es.originator_ip_len);
+            break;
+        case 5:
+            fprintf(out, "5:ipprefix rd=");
+            dump_rd(out, &r->u.ip_prefix.rd);
+            fprintf(out, " esi=");
+            print_hex(out, r->u.ip_prefix.esi, 10);
+            fprintf(out, " tag=");
+            dump_tag(out, r->u.ip_prefix.ethernet_tag);
+            fprintf(out, " pfx=");
+            if (r->u.ip_prefix.prefix_is_v6) {
+                print_hex(out, r->u.ip_prefix.prefix_addr, 16);
+                fprintf(out, "/%u", r->u.ip_prefix.prefix_len);
+            } else {
+                fprintf(out, "%u.%u.%u.%u/%u",
+                        r->u.ip_prefix.prefix_addr[0],
+                        r->u.ip_prefix.prefix_addr[1],
+                        r->u.ip_prefix.prefix_addr[2],
+                        r->u.ip_prefix.prefix_addr[3],
+                        r->u.ip_prefix.prefix_len);
+            }
+            fprintf(out, " gw=");
+            dump_ip(out, r->u.ip_prefix.gateway,
+                    r->u.ip_prefix.gateway_len);
+            fprintf(out, " label=");
+            dump_mpls_label(out, &r->u.ip_prefix.label);
+            break;
+        case 6:
+            fprintf(out, "6:smet rd=");
+            dump_rd(out, &r->u.smet.rd);
+            fprintf(out, " tag=");
+            dump_tag(out, r->u.smet.ethernet_tag);
+            fprintf(out, " src=");
+            dump_ip(out, r->u.smet.source_ip,
+                    r->u.smet.source_ip_len);
+            fprintf(out, " grp=");
+            dump_ip(out, r->u.smet.group_ip,
+                    r->u.smet.group_ip_len);
+            fprintf(out, " orig=");
+            dump_ip(out, r->u.smet.originator_ip,
+                    r->u.smet.originator_ip_len);
+            fprintf(out, " flags=%02x", r->u.smet.flags);
+            break;
+        default:
+            fprintf(out, "%u:?", r->type);
+            break;
+        }
+    }
+    fprintf(out, "]");
+}
+
+/* Print one numeric FlowSpec term list: terms joined by & (AND) or
+ * | (OR); the first term carries a leading & when its AND bit is
+ * set. Comparison: <, >, =, <=, >=, <>, <=>, or ~ (no comparison
+ * bits). Value is decimal. */
+static void dump_flowspec_numeric(
+    FILE *out, const bgpkt_flowspec_numeric *terms, size_t count) {
+    size_t i;
+    for (i = 0; i < count; i++) {
+        const bgpkt_flowspec_numeric *t = &terms[i];
+        if (i == 0) {
+            if (t->and_bit) {
+                fprintf(out, "&");
+            }
+        } else {
+            fprintf(out, t->and_bit ? "&" : "|");
+        }
+        if (t->lt && t->gt && t->eq) {
+            fprintf(out, "<=>");
+        } else if (t->lt && t->eq) {
+            fprintf(out, "<=");
+        } else if (t->gt && t->eq) {
+            fprintf(out, ">=");
+        } else if (t->lt && t->gt) {
+            fprintf(out, "<>");
+        } else if (t->lt) {
+            fprintf(out, "<");
+        } else if (t->gt) {
+            fprintf(out, ">");
+        } else if (t->eq) {
+            fprintf(out, "=");
+        } else {
+            fprintf(out, "~");
+        }
+        fprintf(out, "%llu", (unsigned long long)t->value);
+    }
+}
+
+/* Print one bitmask FlowSpec term list: same joiners; each term is
+ * [!][*|+]0xNNNN (! = NOT, * = match all, + = match any). */
+static void dump_flowspec_bitmask(
+    FILE *out, const bgpkt_flowspec_bitmask *terms, size_t count) {
+    size_t i;
+    for (i = 0; i < count; i++) {
+        const bgpkt_flowspec_bitmask *t = &terms[i];
+        if (i == 0) {
+            if (t->and_bit) {
+                fprintf(out, "&");
+            }
+        } else {
+            fprintf(out, t->and_bit ? "&" : "|");
+        }
+        if (t->not_bit) {
+            fprintf(out, "!");
+        }
+        fprintf(out, "%c0x%04x", t->match_bit ? '*' : '+', t->value);
+    }
+}
+
+static void dump_flowspec(FILE *out, const bgpkt_flowspec_rule *rules,
+                          size_t count) {
+    size_t i;
+    size_t j;
+    fprintf(out, " flowspec=[");
+    for (i = 0; i < count; i++) {
+        if (i > 0) {
+            fprintf(out, ",");
+        }
+        for (j = 0; j < rules[i].component_count; j++) {
+            const bgpkt_flowspec_component *c =
+                &rules[i].components[j];
+            if (j > 0) {
+                fprintf(out, ";");
+            }
+            fprintf(out, "%u:", c->type);
+            if (c->type == 1 || c->type == 2) {
+                if (c->prefix_is_v6) {
+                    print_hex(out, c->prefix_addr, 16);
+                    fprintf(out, "/%u@%u", c->prefix_len,
+                            c->prefix_offset);
+                } else {
+                    fprintf(out, "%u.%u.%u.%u/%u",
+                            c->prefix_addr[0], c->prefix_addr[1],
+                            c->prefix_addr[2], c->prefix_addr[3],
+                            c->prefix_len);
+                }
+            } else if (c->type == 9 || c->type == 12) {
+                dump_flowspec_bitmask(out, c->bitmask,
+                                      c->bitmask_count);
+            } else {
+                dump_flowspec_numeric(out, c->numeric,
+                                      c->numeric_count);
+            }
+        }
+    }
+    fprintf(out, "]");
+}
+
 static void dump_mp_reach(FILE *out, const bgpkt_msg *msg) {
     const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
     size_t i;
@@ -62,7 +362,11 @@ static void dump_mp_reach(FILE *out, const bgpkt_msg *msg) {
     }
     fprintf(out, "14:mp_reach=afi=%u safi=%u nh=", reach->afi,
             reach->safi);
-    if (reach->next_hop_len == 4) {
+    if (reach->next_hop_len == 0) {
+        /* FlowSpec carries no next hop; the oracle defaults to
+         * 0.0.0.0. */
+        fprintf(out, "0.0.0.0");
+    } else if (reach->next_hop_len == 4) {
         fprintf(out, "%u.%u.%u.%u", reach->next_hop[0],
                 reach->next_hop[1], reach->next_hop[2],
                 reach->next_hop[3]);
@@ -93,7 +397,12 @@ static void dump_mp_reach(FILE *out, const bgpkt_msg *msg) {
         }
         dump_prefix6(out, &reach->v6[i]);
     }
-    fprintf(out, "] raw=");
+    fprintf(out, "]");
+    dump_vpn4(out, reach->vpn4, reach->vpn4_count);
+    dump_vpn6(out, reach->vpn6, reach->vpn6_count);
+    dump_evpn(out, reach->evpn, reach->evpn_count);
+    dump_flowspec(out, reach->flowspec, reach->flowspec_count);
+    fprintf(out, " raw=");
     if (reach->raw_len > 0) {
         print_hex(out, reach->raw, reach->raw_len);
     } else {
@@ -125,7 +434,12 @@ static void dump_mp_unreach(FILE *out, const bgpkt_msg *msg) {
         }
         dump_prefix6(out, &unreach->v6[i]);
     }
-    fprintf(out, "] raw=");
+    fprintf(out, "]");
+    dump_vpn4(out, unreach->vpn4, unreach->vpn4_count);
+    dump_vpn6(out, unreach->vpn6, unreach->vpn6_count);
+    dump_evpn(out, unreach->evpn, unreach->evpn_count);
+    dump_flowspec(out, unreach->flowspec, unreach->flowspec_count);
+    fprintf(out, " raw=");
     if (unreach->raw_len > 0) {
         print_hex(out, unreach->raw, unreach->raw_len);
     } else {

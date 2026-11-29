@@ -4,8 +4,8 @@ The harness (`run_diff.sh`) compares bgpkt against rustbgpd-wire on
 three files:
 
 - `vectors.txt` — both implementations must agree exactly (same
-  accept/reject, same canonical dump). 52 vectors.
-- `vectors_strict.txt` — the oracle accepts, bgpkt rejects. 19
+  accept/reject, same canonical dump). 65 vectors.
+- `vectors_strict.txt` — the oracle accepts, bgpkt rejects. 23
   vectors. Every one is a case where bgpkt is stricter than the
   oracle on purpose: the task's wire rules require rejection, and
   the oracle is lenient. None is a bgpkt bug.
@@ -32,26 +32,60 @@ three files:
 | `mp_reach_duplicate` | accepts, prints both MP_REACH attributes | `DUPLICATE_ATTRIBUTE` | duplicate attribute type in one UPDATE is an error |
 | `mp_cap_bad_len` | accepts, stores the 3-byte capability as Unknown | `BAD_CAPABILITY` | a Multiprotocol Extensions capability must be exactly 4 bytes (RFC 4760 section 8) |
 | `route_refresh_orf` | accepts, parses the ORF section | `BAD_LENGTH` | ORF bodies (RFC 5291) are out of scope; a ROUTE-REFRESH body must be exactly 4 bytes |
+| `vpn_trailing_v4`, `vpn_trailing_v6` | accepts, masks host bits | `BAD_PREFIX` | trailing bits beyond the prefix length must be zero, in VPN NLRI too |
+| `evpn_type5_trailing` | accepts, masks host bits | `BAD_PREFIX` | trailing bits beyond the prefix length must be zero, in EVPN type 5 too |
+| `flowspec_trailing` | accepts, masks host bits | `BAD_PREFIX` | trailing bits beyond the prefix length must be zero, in FlowSpec prefix components too |
 
 ## Lenient acceptances (oracle rejects, bgpkt accepts)
 
 | vector | oracle | bgpkt | rule |
 | --- | --- | --- | --- |
 | `open_param` | rejects every optional parameter that is not a capability (`UnsupportedOptionalParameter`) | preserves it raw | RFC 4271 defines optional parameters beyond capabilities, and a codec that drops them is lossy. The parameter is still length-checked and round-trips byte-identically. |
-| `mp_reach_raw` | tries to parse the NLRI as EVPN (AFI 25, SAFI 70) and rejects the bytes | carries the NLRI as validated raw bytes | any AFI/SAFI bgpkt does not parse typed is carried raw, never dropped |
 | `mp_reach_raw99`, `mp_unreach_raw99` | rejects the unknown AFI 99 / SAFI 99 at classification | carries the NLRI as validated raw bytes | same raw-carriage rule; only the framing (AFI/SAFI/NH-len/reserved) is checked |
+| `mp_reach_raw_bgpls_evpn` | rejects the AFI 16388 / SAFI 70 combination at classification | carries the NLRI as validated raw bytes | same raw-carriage rule; an AFI/SAFI pair the oracle knows individually but not as a pair is still raw-carried |
+
+## Typed families (since v0.3.0)
+
+VPNv4/VPNv6 (AFI 1/2, SAFI 128), EVPN (AFI 25, SAFI 70) and IPv4
+FlowSpec (AFI 1, SAFI 133) are parsed typed by both implementations
+now, so their vectors live in `vectors.txt` (13 vectors: `vpn_reach4`,
+`vpn_reach6`, `vpn_unreach4`, `vpn_unreach6_echoed`,
+`vpn_reach6_noll`, `evpn_reach`, `evpn_unreach`,
+`evpn_reach_mixed`, `flowspec_reach`, `flowspec_unreach`,
+`flowspec_multi`, `flowspec_wide_value`, `flowspec_long`). The
+canonical dump prints VPN label stacks as `label:tc:s` joined by
+`+` (`-` for an empty stack), the RD as 16 hex digits, EVPN routes
+per type (`1:ead`, `2:macip`, `3:imet`, `4:es`, `5:ipprefix`,
+`6:smet`, with `MAX_ET` for tag `0xFFFFFFFF` and `flags` as two hex
+digits), and FlowSpec components `;`-joined within a rule and
+`,`-joined across rules, numeric terms as `<cmp><decimal>` with
+`&`/`|` joiners and bitmask terms as `[!][*|+]0x%04x`. The first
+term's `and_bit` is printed as a leading `&` (the oracle writes it
+verbatim on encode, so the dump stays lossless).
+
+Two deliberate gaps remain in the dump:
+
+- EVPN unknown route types are discarded by both implementations
+  (RFC 7606 section 5.4), so they never appear in either dump; the
+  count is exposed by bgpkt as `evpn_discarded` on the view and
+  pinned by unit tests instead (`Evpn.ReachDecodes` asserts
+  `evpn_discarded == 1` for `evpn_reach`, which carries an unknown
+  type 9 route).
+- IPv6 FlowSpec (AFI 2, SAFI 133), BGP-LS (AFI 16388, SAFI 71/72),
+  labeled unicast (AFI 1/2, SAFI 4) and RT-Constrain (AFI 1,
+  SAFI 132) are parsed typed by the oracle but carried raw by
+  bgpkt. A valid vector would decode on both sides but print
+  different dumps, so no such vector can live in any of the three
+  files. The raw-carriage rule itself is witnessed by
+  `mp_reach_raw_bgpls_evpn` in `vectors_lenient.txt`.
 
 ## Vectors outside the shared corpus
 
-- EVPN / VPNv4 / VPNv6 / FlowSpec / BGP-LS / labeled-unicast /
-  RT-Constrain MP NLRI: the oracle parses these families typed
-  (its `MpReachNlri` carries `evpn_announced`, `vpn_announced`,
-  `flowspec_announced` and friends); bgpkt carries them as raw
-  bytes by design. A valid typed vector would decode on both sides
-  but print different dumps, so no such vector can live in any of
-  the three files. The divergence is witnessed by `mp_reach_raw`
-  in `vectors_lenient.txt` (the oracle's typed EVPN parse rejects
-  the bytes bgpkt carries raw).
+- EVPN type 6 announcement flag profiles (RFC 9251 section 9.7):
+  neither the oracle's primary parse path (used by the harness) nor
+  bgpkt validates them, so an off-profile flags byte is accepted by
+  both and appears verbatim in the dump (`evpn_reach_mixed` carries
+  `flags=ff`).
 
 ## A bug the differential run caught
 
