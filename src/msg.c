@@ -293,6 +293,9 @@ enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi) {
     if ((afi == 1 || afi == 2) && safi == 4) {
         return BGPKT_MP_LABELED;
     }
+    if (afi == 1 && safi == 132) {
+        return BGPKT_MP_RTC;
+    }
     return BGPKT_MP_RAW;
 }
 
@@ -381,6 +384,8 @@ static void sync_mp_reach_view(bgpkt_msg *msg) {
         msg->mp_reach_labeled6_count > 0 ? msg->mp_reach_labeled6
                                         : NULL;
     view->labeled6_count = msg->mp_reach_labeled6_count;
+    view->rtc = msg->mp_reach_rtc_count > 0 ? msg->mp_reach_rtc : NULL;
+    view->rtc_count = msg->mp_reach_rtc_count;
     view->raw = msg->mp_reach_raw_len > 0 ? msg->mp_reach_raw : NULL;
     view->raw_len = msg->mp_reach_raw_len;
 }
@@ -419,6 +424,9 @@ static void sync_mp_unreach_view(bgpkt_msg *msg) {
         msg->mp_unreach_labeled6_count > 0 ? msg->mp_unreach_labeled6
                                           : NULL;
     view->labeled6_count = msg->mp_unreach_labeled6_count;
+    view->rtc =
+        msg->mp_unreach_rtc_count > 0 ? msg->mp_unreach_rtc : NULL;
+    view->rtc_count = msg->mp_unreach_rtc_count;
     view->raw =
         msg->mp_unreach_raw_len > 0 ? msg->mp_unreach_raw : NULL;
     view->raw_len = msg->mp_unreach_raw_len;
@@ -684,6 +692,42 @@ bgpkt_error bgpkt_msg_add_mp_labeled(bgpkt_msg *msg, int reach, int v6,
         (*list4)[*count4].label_count = label_count;
         (*count4)++;
     }
+    if (reach) {
+        sync_mp_reach_view(msg);
+    } else {
+        sync_mp_unreach_view(msg);
+    }
+    return BGPKT_OK;
+}
+
+/* Append one RT-Constrain NLRI (by value: entries are flat). */
+bgpkt_error bgpkt_msg_add_mp_rtc(bgpkt_msg *msg, int reach,
+                                 const bgpkt_rtc_nlri *entry) {
+    bgpkt_rtc_nlri **list;
+    size_t *count;
+    size_t *cap;
+    bgpkt_rtc_nlri *grown;
+    if (reach) {
+        list = &msg->mp_reach_rtc;
+        count = &msg->mp_reach_rtc_count;
+        cap = &msg->mp_reach_rtc_cap;
+    } else {
+        list = &msg->mp_unreach_rtc;
+        count = &msg->mp_unreach_rtc_count;
+        cap = &msg->mp_unreach_rtc_cap;
+    }
+    if (*count == *cap) {
+        size_t next = *cap == 0 ? 4 : *cap * 2;
+        grown = (bgpkt_rtc_nlri *)bgpkt_realloc(
+            &msg->alloc, *list, next * sizeof(*grown));
+        if (grown == NULL) {
+            return BGPKT_ERR_NOSPACE;
+        }
+        *list = grown;
+        *cap = next;
+    }
+    (*list)[*count] = *entry;
+    (*count)++;
     if (reach) {
         sync_mp_reach_view(msg);
     } else {
@@ -1161,6 +1205,7 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
                           msg->mp_reach_labeled4_count,
                           msg->mp_reach_labeled6,
                           msg->mp_reach_labeled6_count);
+        bgpkt_free(&msg->alloc, msg->mp_reach_rtc);
         bgpkt_free(&msg->alloc, msg->mp_reach_raw);
         bgpkt_free(&msg->alloc, msg->mp_reach_nh_heap);
         msg->mp_reach_v4 = NULL;
@@ -1196,6 +1241,9 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         msg->mp_reach_labeled6 = NULL;
         msg->mp_reach_labeled6_count = 0;
         msg->mp_reach_labeled6_cap = 0;
+        msg->mp_reach_rtc = NULL;
+        msg->mp_reach_rtc_count = 0;
+        msg->mp_reach_rtc_cap = 0;
         msg->mp_reach_raw = NULL;
         msg->mp_reach_raw_len = 0;
         msg->mp_reach_nh_heap = NULL;
@@ -1219,6 +1267,7 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
                           msg->mp_unreach_labeled4_count,
                           msg->mp_unreach_labeled6,
                           msg->mp_unreach_labeled6_count);
+        bgpkt_free(&msg->alloc, msg->mp_unreach_rtc);
         bgpkt_free(&msg->alloc, msg->mp_unreach_raw);
         msg->mp_unreach_v4 = NULL;
         msg->mp_unreach_v4_count = 0;
@@ -1253,6 +1302,9 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         msg->mp_unreach_labeled6 = NULL;
         msg->mp_unreach_labeled6_count = 0;
         msg->mp_unreach_labeled6_cap = 0;
+        msg->mp_unreach_rtc = NULL;
+        msg->mp_unreach_rtc_count = 0;
+        msg->mp_unreach_rtc_cap = 0;
         msg->mp_unreach_raw = NULL;
         msg->mp_unreach_raw_len = 0;
         msg->has_mp_unreach = 0;
@@ -1278,6 +1330,7 @@ int bgpkt_msg_mp_has_nlri(const bgpkt_msg *msg, int reach) {
                msg->mp_reach_bgpls_discarded > 0 ||
                msg->mp_reach_labeled4_count > 0 ||
                msg->mp_reach_labeled6_count > 0 ||
+               msg->mp_reach_rtc_count > 0 ||
                msg->mp_reach_raw_len > 0;
     }
     return msg->mp_unreach_v4_count > 0 ||
@@ -1291,6 +1344,7 @@ int bgpkt_msg_mp_has_nlri(const bgpkt_msg *msg, int reach) {
            msg->mp_unreach_bgpls_discarded > 0 ||
            msg->mp_unreach_labeled4_count > 0 ||
            msg->mp_unreach_labeled6_count > 0 ||
+           msg->mp_unreach_rtc_count > 0 ||
            msg->mp_unreach_raw_len > 0;
 }
 

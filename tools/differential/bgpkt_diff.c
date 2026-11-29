@@ -204,6 +204,25 @@ static void dump_labeled6(FILE *out, const bgpkt_labeled6_nlri *entries,
     fprintf(out, "]");
 }
 
+static void dump_rtc(FILE *out, const bgpkt_rtc_nlri *entries,
+                     size_t count) {
+    size_t i;
+    fprintf(out, " rtc=[");
+    for (i = 0; i < count; i++) {
+        if (i > 0) {
+            fprintf(out, ",");
+        }
+        if (entries[i].prefix_len == 0) {
+            fprintf(out, "default");
+        } else {
+            fprintf(out, "%u:", entries[i].origin_as);
+            print_hex(out, entries[i].route_target, 8);
+            fprintf(out, "/%u", entries[i].prefix_len);
+        }
+    }
+    fprintf(out, "]");
+}
+
 static void dump_evpn(FILE *out, const bgpkt_evpn_route *routes,
                       size_t count) {
     size_t i;
@@ -510,6 +529,7 @@ static void dump_mp_reach(FILE *out, const bgpkt_msg *msg) {
     dump_evpn(out, reach->evpn, reach->evpn_count);
     dump_flowspec(out, reach->flowspec, reach->flowspec_count);
     dump_bgpls(out, reach->bgpls, reach->bgpls_count);
+    dump_rtc(out, reach->rtc, reach->rtc_count);
     fprintf(out, " raw=");
     if (reach->raw_len > 0) {
         print_hex(out, reach->raw, reach->raw_len);
@@ -550,6 +570,7 @@ static void dump_mp_unreach(FILE *out, const bgpkt_msg *msg) {
     dump_evpn(out, unreach->evpn, unreach->evpn_count);
     dump_flowspec(out, unreach->flowspec, unreach->flowspec_count);
     dump_bgpls(out, unreach->bgpls, unreach->bgpls_count);
+    dump_rtc(out, unreach->rtc, unreach->rtc_count);
     fprintf(out, " raw=");
     if (unreach->raw_len > 0) {
         print_hex(out, unreach->raw, unreach->raw_len);

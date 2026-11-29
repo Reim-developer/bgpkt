@@ -310,6 +310,7 @@ Exactly one NLRI view is populated, by AFI/SAFI:
 - Labeled unicast IPv4 (AFI 1, SAFI 4): `labeled4` / `labeled4_count`
   (see below).
 - Labeled unicast IPv6 (AFI 2, SAFI 4): `labeled6` / `labeled6_count`.
+- RT-Constrain (AFI 1, SAFI 132): `rtc` / `rtc_count` (see below).
 - EVPN (AFI 25, SAFI 70): `evpn` / `evpn_count`.
 - IPv4 FlowSpec (AFI 1, SAFI 133): `flowspec` / `flowspec_count`.
 - IPv6 FlowSpec (AFI 2, SAFI 133): `flowspec` / `flowspec_count`
@@ -332,12 +333,18 @@ next hop is ignored on receipt and written as 0 by the builders.
 FlowSpec takes a zero-length next hop (it carries none).
 BGP-LS takes a 4, 16 or 32-byte next hop. Labeled unicast takes a
 4, 16 or 32-byte next hop, like IPv4 unicast (the oracle reuses
-the unicast next-hop decoder for it).
+the unicast next-hop decoder for it). RT-Constrain takes a 4, 16
+or 32-byte next hop too (RFC 4684 section 4 defines 4- and
+16-byte next hops; the 32-byte IPv6 global/link-local form is
+accepted as well).
 
 The typed setters take IPv4 or IPv6 prefixes; the raw setters take
 verbatim NLRI bytes for any other AFI/SAFI and reject (1, 1),
 (2, 1), (1, 4), (2, 4), (1, 128), (2, 128), (25, 70), (1, 133),
-(2, 133) and (16388, 71) — use the typed setters for those. The raw setters accept a next hop up to the
+(2, 133), (1, 132) and (16388, 71) — use the typed setters for
+those. (2, 132) is not rejected: RT-Constrain is AFI 1 only
+(RFC 4684 section 7), so an IPv6 RT-Constrain NLRI stays
+raw-carried. The raw setters accept a next hop up to the
 255-byte wire cap (the view stores up to 48 bytes inline and
 heap-allocates past that). An empty prefix list is legal: an
 empty MP_REACH is the End-of-RIB marker, an empty MP_UNREACH
@@ -563,6 +570,33 @@ built with the setters always uses the compatibility field.
 
 Add-Path is not supported: a path identifier is never read or
 written, the same boundary as VPN.
+
+### RT-Constrain (AFI 1, SAFI 132, RFC 4684)
+
+```c
+typedef struct {
+    uint32_t origin_as;
+    uint8_t route_target[8]; /* raw extended-community bytes */
+    uint8_t prefix_len;      /* 0 (default) or 32..96 */
+} bgpkt_rtc_nlri;
+```
+
+An RT-Constrain NLRI is a prefix over 96 bits: the origin AS
+(4 octets) followed by the route target (8 octets, the raw
+extended-community value, big-endian). The length byte counts
+the covered bits; the value is `ceil(len/8)` bytes. Length 0 is
+the default/wildcard membership — interest in every Route
+Target — encoded as a single `0x00` byte. A non-default length
+is 32..96: lengths 1-31 cannot cover the origin-AS field and
+are malformed, and bits past the length must be zero. A partial
+prefix (32..95 bits) covers only the leading route-target
+bytes; the rest are zero in the view. The next hop is the
+advertising router's address, not a VPN next hop: it is 4, 16
+or 32 bytes, like unicast.
+
+RT-Constrain is AFI 1 only (RFC 4684 section 7): (2, 132) is
+rejected by the oracle too, and bgpkt carries it as validated
+raw bytes. Add-Path is not supported, the same boundary as VPN.
 
 ### FlowSpec (AFI 1, SAFI 133, RFC 8955; AFI 2, SAFI 133, RFC 8956)
 

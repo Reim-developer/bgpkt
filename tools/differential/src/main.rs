@@ -199,6 +199,21 @@ fn dump_labeled_entries(
     (format!("[{}]", v4.join(",")), format!("[{}]", v6.join(",")))
 }
 
+fn dump_rtc(entries: &[rustbgpd_wire::rtc::RtcNlri]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for e in entries {
+        if e.prefix_len == 0 {
+            parts.push("default".to_string());
+        } else {
+            parts.push(format!(
+                "{}:{:016x}/{}",
+                e.origin_as, e.route_target_bits, e.prefix_len
+            ));
+        }
+    }
+    format!("[{}]", parts.join(","))
+}
+
 fn dump_evpn(routes: &[rustbgpd_wire::evpn::EvpnRoute]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for r in routes {
@@ -498,8 +513,9 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
                 let evpn = dump_evpn(&mp.evpn_announced);
                 let flowspec = dump_flowspec(&mp.flowspec_announced);
                 let bgpls = dump_bgpls(&mp.bgpls_announced);
+                let rtc = dump_rtc(&mp.rtc_announced);
                 parts.push(format!(
-                    "14:mp_reach=afi={} safi={} nh={} ll={} v4={} v6={} vpn4={} vpn6={} labeled4={} labeled6={} evpn={} flowspec={} bgpls={} raw=-",
+                    "14:mp_reach=afi={} safi={} nh={} ll={} v4={} v6={} vpn4={} vpn6={} labeled4={} labeled6={} evpn={} flowspec={} bgpls={} rtc={} raw=-",
                     mp.afi as u16,
                     mp.safi as u8,
                     fmt_ip(&mp.next_hop),
@@ -512,7 +528,8 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
                     labeled6,
                     evpn,
                     flowspec,
-                    bgpls
+                    bgpls,
+                    rtc
                 ));
             }
             PathAttribute::MpUnreachNlri(mp) => {
@@ -523,8 +540,9 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
                 let evpn = dump_evpn(&mp.evpn_withdrawn);
                 let flowspec = dump_flowspec(&mp.flowspec_withdrawn);
                 let bgpls = dump_bgpls(&mp.bgpls_withdrawn);
+                let rtc = dump_rtc(&mp.rtc_withdrawn);
                 parts.push(format!(
-                    "15:mp_unreach=afi={} safi={} v4={} v6={} vpn4={} vpn6={} labeled4={} labeled6={} evpn={} flowspec={} bgpls={} raw=-",
+                    "15:mp_unreach=afi={} safi={} v4={} v6={} vpn4={} vpn6={} labeled4={} labeled6={} evpn={} flowspec={} bgpls={} rtc={} raw=-",
                     mp.afi as u16,
                     mp.safi as u8,
                     v4,
@@ -535,7 +553,8 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
                     labeled6,
                     evpn,
                     flowspec,
-                    bgpls
+                    bgpls,
+                    rtc
                 ));
             }
             PathAttribute::Communities(values) => {

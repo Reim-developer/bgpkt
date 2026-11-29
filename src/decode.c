@@ -426,6 +426,59 @@ static bgpkt_error vpn_parse_nlri(const uint8_t *v, size_t *pos,
  * discarded and scratch->label_count is 0. Mirrors the oracle's
  * decode_one_labeled_nlri / decode_one_labeled_withdraw_nlri;
  * trailing prefix bits are rejected here (the oracle masks them). */
+/* Parse one RT-Constrain NLRI (AFI 1, SAFI 132, RFC 4684): a
+ * 0-96 bit prefix over origin AS (4 octets) + route target
+ * (8 octets). The zero-length prefix is the default membership;
+ * a non-default prefix is 32..96 bits. Lengths 1-31 and over 96,
+ * truncated values and non-zero bits past prefix_len are errors,
+ * at the NLRI start. */
+static bgpkt_error rtc_parse_nlri(const uint8_t *v, size_t *pos,
+                                  size_t vlen, bgpkt_rtc_nlri *entry,
+                                  size_t off_base,
+                                  bgpkt_decode_error *err) {
+    size_t start = *pos;
+    unsigned prefix_len;
+    size_t value_len;
+    if (*pos + 1 > vlen) {
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base + start,
+                    "RT-Constrain NLRI truncated");
+    }
+    prefix_len = v[*pos];
+    *pos += 1;
+    if (prefix_len != 0 && (prefix_len < 32 || prefix_len > 96)) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + start,
+                    "RT-Constrain NLRI prefix length %u is not 0 or "
+                    "32..96",
+                    prefix_len);
+    }
+    value_len = (prefix_len + 7) / 8;
+    if (*pos + value_len > vlen) {
+        return fail(err, BGPKT_ERR_TRUNCATED, off_base + start,
+                    "RT-Constrain NLRI truncated");
+    }
+    /* Trailing bits: any bit past prefix_len in the last value
+     * byte must be zero (the oracle masks them; bgpkt rejects). */
+    if (prefix_len != 0 && (prefix_len % 8) != 0) {
+        uint8_t last = v[*pos + value_len - 1];
+        uint8_t mask = (uint8_t)(0xFFu >> (prefix_len % 8));
+        if ((last & mask) != 0) {
+            return fail(err, BGPKT_ERR_BAD_PREFIX, off_base + start,
+                        "RT-Constrain NLRI has trailing bits set");
+        }
+    }
+    memset(entry, 0, sizeof(*entry));
+    entry->prefix_len = (uint8_t)prefix_len;
+    if (value_len >= 4) {
+        entry->origin_as = ((uint32_t)v[*pos] << 24) |
+                           ((uint32_t)v[*pos + 1] << 16) |
+                           ((uint32_t)v[*pos + 2] << 8) |
+                           (uint32_t)v[*pos + 3];
+        memcpy(entry->route_target, v + *pos + 4, value_len - 4);
+    }
+    *pos += value_len;
+    return BGPKT_OK;
+}
+
 static bgpkt_error labeled_parse_nlri(const uint8_t *v, size_t *pos,
                                       size_t vlen, int v6, int withdraw,
                                       struct vpn_scratch *scratch,
@@ -1383,6 +1436,13 @@ static bgpkt_error decode_mp_nlri(bgpkt_msg *msg, int reach,
                 rc = bgpkt_msg_add_mp_labeled(msg, reach, 1, NULL,
                                               &entry);
             }
+        } else if (family == BGPKT_MP_RTC) {
+            bgpkt_rtc_nlri entry;
+            rc = rtc_parse_nlri(v, &pos, vlen, &entry, value_off, err);
+            if (rc != BGPKT_OK) {
+                return rc;
+            }
+            rc = bgpkt_msg_add_mp_rtc(msg, reach, &entry);
         } else {
             struct vpn_scratch scratch;
             bgpkt_error vrc;
@@ -1464,12 +1524,13 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
         return BGPKT_OK;
     }
     /* Next-hop length rules per family (same as the oracle). */
-    if (family == BGPKT_MP_UNICAST || family == BGPKT_MP_LABELED) {
+    if (family == BGPKT_MP_UNICAST || family == BGPKT_MP_LABELED ||
+        family == BGPKT_MP_RTC) {
         /* IPv4 unicast takes 4, 16 or 32 bytes (RFC 8950 allows an
          * IPv6 next hop for IPv4 NLRI), IPv6 unicast takes 16 or
          * 32. A 32-byte next hop is the global address followed by
-         * the IPv6 link-local address. Labeled unicast shares the
-         * unicast next-hop decoder. */
+         * the IPv6 link-local address. Labeled unicast and
+         * RT-Constrain share the unicast next-hop decoder. */
         if (afi == 1) {
             if (nh_len != 4 && nh_len != 16 && nh_len != 32) {
                 return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 3,

@@ -163,6 +163,18 @@ int main() {
     Write("update_mp_reach_labeled4_trailing",
           Vec(kUpdateMpReachLabeled4Trailing,
               sizeof(kUpdateMpReachLabeled4Trailing)));
+    Write("update_mp_reach_rtc",
+          Vec(kUpdateMpReachRtc, sizeof(kUpdateMpReachRtc)));
+    Write("update_mp_reach_rtc_default",
+          Vec(kUpdateMpReachRtcDefault,
+              sizeof(kUpdateMpReachRtcDefault)));
+    Write("update_mp_unreach_rtc",
+          Vec(kUpdateMpUnreachRtc, sizeof(kUpdateMpUnreachRtc)));
+    Write("update_mp_reach_rtc_multi",
+          Vec(kUpdateMpReachRtcMulti, sizeof(kUpdateMpReachRtcMulti)));
+    Write("update_mp_reach_rtc_trailing",
+          Vec(kUpdateMpReachRtcTrailing,
+              sizeof(kUpdateMpReachRtcTrailing)));
     Write("update_mp_reach_v6_empty",
           Vec(kUpdateMpReachV6Empty, sizeof(kUpdateMpReachV6Empty)));
     v = Vec(kOpen, sizeof(kOpen));

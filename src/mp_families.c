@@ -65,6 +65,11 @@ bgpkt_error bgpkt_mpf_store(bgpkt_msg *msg, int reach, uint8_t type,
                 msg, reach, 1, NULL,
                 &((const bgpkt_labeled6_nlri *)entries)[i]);
             break;
+        case MPF_ENTRIES_RTC:
+            rc = bgpkt_msg_add_mp_rtc(
+                msg, reach,
+                &((const bgpkt_rtc_nlri *)entries)[i]);
+            break;
         }
         if (rc != BGPKT_OK) {
             bgpkt_msg_clear_mp(msg, reach);
@@ -1377,4 +1382,156 @@ bgpkt_error bgpkt_update_set_mp_reach_flowspec6(
 bgpkt_error bgpkt_update_set_mp_unreach_flowspec6(
     bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count) {
     return flowspec_set_mp(msg, 0, 2, rules, count);
+}
+
+/* Validate one RT-Constrain NLRI for the builders. */
+static bgpkt_error rtc_entry_validate(const bgpkt_rtc_nlri *entry) {
+    uint8_t len = entry->prefix_len;
+    size_t j;
+    if (len != 0 && (len < 32 || len > 96)) {
+        return BGPKT_ERR_BAD_PREFIX;
+    }
+    if (len == 0) {
+        /* The default membership is all-zero by construction; a
+         * caller passing an origin AS or route target with a zero
+         * length is a mistake, not a wildcard. */
+        if (entry->origin_as != 0) {
+            return BGPKT_ERR_BAD_ATTRIBUTE;
+        }
+        for (j = 0; j < sizeof(entry->route_target); j++) {
+            if (entry->route_target[j] != 0) {
+                return BGPKT_ERR_BAD_ATTRIBUTE;
+            }
+        }
+        return BGPKT_OK;
+    }
+    /* Bits past prefix_len in the last covered byte must be zero. */
+    if ((len % 8) != 0) {
+        uint8_t wire[12];
+        size_t last = (size_t)((len + 7) / 8) - 1;
+        uint8_t mask = (uint8_t)(0xFFu >> (len % 8));
+        wire[0] = (uint8_t)(entry->origin_as >> 24);
+        wire[1] = (uint8_t)(entry->origin_as >> 16);
+        wire[2] = (uint8_t)(entry->origin_as >> 8);
+        wire[3] = (uint8_t)entry->origin_as;
+        memcpy(wire + 4, entry->route_target, 8);
+        if ((wire[last] & mask) != 0) {
+            return BGPKT_ERR_BAD_PREFIX;
+        }
+    }
+    return BGPKT_OK;
+}
+
+/* Wire length of one RT-Constrain NLRI entry, including its
+ * length byte. */
+static size_t rtc_entry_wire_len(uint8_t prefix_len) {
+    return 1 + (size_t)((prefix_len + 7) / 8);
+}
+
+/* Encode one RT-Constrain NLRI entry at pos; returns the next
+ * position. */
+static size_t rtc_put_entry(uint8_t *value, size_t pos,
+                            const bgpkt_rtc_nlri *entry) {
+    size_t nbytes = (size_t)((entry->prefix_len + 7) / 8);
+    value[pos] = entry->prefix_len;
+    pos++;
+    if (nbytes >= 4) {
+        value[pos] = (uint8_t)(entry->origin_as >> 24);
+        value[pos + 1] = (uint8_t)(entry->origin_as >> 16);
+        value[pos + 2] = (uint8_t)(entry->origin_as >> 8);
+        value[pos + 3] = (uint8_t)entry->origin_as;
+        memcpy(value + pos + 4, entry->route_target, nbytes - 4);
+    }
+    return pos + nbytes;
+}
+
+bgpkt_error bgpkt_update_set_mp_reach_rtc(
+    bgpkt_msg *msg, const uint8_t *next_hop,
+    const bgpkt_rtc_nlri *entries, size_t count) {
+    size_t i;
+    size_t total;
+    uint8_t *value;
+    size_t pos;
+    bgpkt_error rc;
+    if (!bgpkt_mp_is_update(msg) || next_hop == NULL) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (entries == NULL && count != 0) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (bgpkt_mp_has_attr(msg, 14)) {
+        return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
+    }
+    if (bgpkt_mp_next_hop_is_zero(next_hop, 4)) {
+        return BGPKT_ERR_BAD_ATTRIBUTE;
+    }
+    for (i = 0; i < count; i++) {
+        rc = rtc_entry_validate(&entries[i]);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+    }
+    total = 4 + 4 + 1;
+    for (i = 0; i < count; i++) {
+        total += rtc_entry_wire_len(entries[i].prefix_len);
+    }
+    value = (uint8_t *)bgpkt_alloc(&msg->alloc, total);
+    if (value == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    bgpkt_wr_u16(value, 1);
+    value[2] = 132;
+    value[3] = 4;
+    memcpy(value + 4, next_hop, 4);
+    value[8] = 0;
+    pos = 9;
+    for (i = 0; i < count; i++) {
+        pos = rtc_put_entry(value, pos, &entries[i]);
+    }
+    rc = bgpkt_mpf_store(msg, 1, 14, value, total, 1, 132, next_hop, 4,
+                         MPF_ENTRIES_RTC, entries, count);
+    bgpkt_free(&msg->alloc, value);
+    return rc;
+}
+
+bgpkt_error bgpkt_update_set_mp_unreach_rtc(
+    bgpkt_msg *msg, const bgpkt_rtc_nlri *entries, size_t count) {
+    size_t i;
+    size_t total;
+    uint8_t *value;
+    size_t pos;
+    bgpkt_error rc;
+    if (!bgpkt_mp_is_update(msg)) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (entries == NULL && count != 0) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (bgpkt_mp_has_attr(msg, 15)) {
+        return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
+    }
+    for (i = 0; i < count; i++) {
+        rc = rtc_entry_validate(&entries[i]);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+    }
+    total = 3;
+    for (i = 0; i < count; i++) {
+        total += rtc_entry_wire_len(entries[i].prefix_len);
+    }
+    value = (uint8_t *)bgpkt_alloc(&msg->alloc, total);
+    if (value == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    bgpkt_wr_u16(value, 1);
+    value[2] = 132;
+    pos = 3;
+    for (i = 0; i < count; i++) {
+        pos = rtc_put_entry(value, pos, &entries[i]);
+    }
+    rc = bgpkt_mpf_store(msg, 0, 15, value, total, 1, 132, NULL, 0,
+                         MPF_ENTRIES_RTC, entries, count);
+    bgpkt_free(&msg->alloc, value);
+    return rc;
 }

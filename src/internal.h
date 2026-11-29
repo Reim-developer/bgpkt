@@ -169,6 +169,9 @@ struct bgpkt_msg {
     bgpkt_labeled6_nlri *mp_reach_labeled6;
     size_t mp_reach_labeled6_count;
     size_t mp_reach_labeled6_cap;
+    bgpkt_rtc_nlri *mp_reach_rtc;
+    size_t mp_reach_rtc_count;
+    size_t mp_reach_rtc_cap;
     uint8_t *mp_reach_raw;
     size_t mp_reach_raw_len;
     bgpkt_mp_reach mp_reach_view;
@@ -210,6 +213,9 @@ struct bgpkt_msg {
     bgpkt_labeled6_nlri *mp_unreach_labeled6;
     size_t mp_unreach_labeled6_count;
     size_t mp_unreach_labeled6_cap;
+    bgpkt_rtc_nlri *mp_unreach_rtc;
+    size_t mp_unreach_rtc_count;
+    size_t mp_unreach_rtc_cap;
     size_t mp_unreach_bgpls_blocks_cap;
     uint8_t *mp_unreach_raw;
     size_t mp_unreach_raw_len;
@@ -235,6 +241,7 @@ enum bgpkt_mp_family {
     BGPKT_MP_FLOWSPEC, /* (1, 133), (2, 133) */
     BGPKT_MP_BGP_LS,   /* (16388, 71) */
     BGPKT_MP_LABELED,  /* (1, 4), (2, 4) */
+    BGPKT_MP_RTC,      /* (1, 132) */
     BGPKT_MP_RAW       /* anything else */
 };
 enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi);
@@ -292,6 +299,9 @@ bgpkt_error bgpkt_msg_add_mp_vpn(bgpkt_msg *msg, int reach, int v6,
 bgpkt_error bgpkt_msg_add_mp_labeled(bgpkt_msg *msg, int reach, int v6,
                                      const bgpkt_labeled4_nlri *e4,
                                      const bgpkt_labeled6_nlri *e6);
+/* Append one RT-Constrain NLRI (by value: entries are flat). */
+bgpkt_error bgpkt_msg_add_mp_rtc(bgpkt_msg *msg, int reach,
+                                 const bgpkt_rtc_nlri *entry);
 /* Append one EVPN route (by value: routes are self-contained). */
 bgpkt_error bgpkt_msg_add_mp_evpn(bgpkt_msg *msg, int reach,
                                   const bgpkt_evpn_route *route);
@@ -341,7 +351,8 @@ enum mpf_entries {
     MPF_ENTRIES_FLOWSPEC,
     MPF_ENTRIES_BGP_LS,
     MPF_ENTRIES_LABELED4,
-    MPF_ENTRIES_LABELED6
+    MPF_ENTRIES_LABELED6,
+    MPF_ENTRIES_RTC
 };
 
 /* Store one MP attribute for the typed families (mp_families.c):

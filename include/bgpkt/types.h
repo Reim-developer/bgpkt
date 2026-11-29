@@ -149,6 +149,20 @@ typedef struct bgpkt_labeled6_nlri {
     bgpkt_prefix6 prefix;
 } bgpkt_labeled6_nlri;
 
+/* One RT-Constrain NLRI (AFI 1, SAFI 132, RFC 4684): a 0-96 bit
+ * prefix over the origin AS (4 octets) + route target (8 octets).
+ * The zero-length prefix is the default/wildcard membership
+ * (interest in every Route Target); a non-default prefix is
+ * 32..96 bits — lengths 1-31 cannot cover the origin-AS field
+ * and are malformed. Bits past prefix_len must be zero. The
+ * route target is the raw 8-octet extended-community value,
+ * big-endian; only the bytes the prefix covers are meaningful. */
+typedef struct {
+    uint32_t origin_as;
+    uint8_t route_target[8];
+    uint8_t prefix_len; /* 0 (default) or 32..96 */
+} bgpkt_rtc_nlri;
+
 /* One EVPN Ethernet Auto-Discovery route, type 1 (RFC 7432
  * section 7.1). ethernet_tag == 0xFFFFFFFF is the per-ES route
  * (MAX_ET); any other tag is per-EVI. esi is never all-zero. */
@@ -442,6 +456,8 @@ typedef struct bgpkt_mp_reach {
     size_t labeled4_count;
     const bgpkt_labeled6_nlri *labeled6;
     size_t labeled6_count;
+    const bgpkt_rtc_nlri *rtc;
+    size_t rtc_count;
     const uint8_t *raw;
     size_t raw_len;
 } bgpkt_mp_reach;
@@ -471,6 +487,8 @@ typedef struct bgpkt_mp_unreach {
     size_t labeled4_count;
     const bgpkt_labeled6_nlri *labeled6;
     size_t labeled6_count;
+    const bgpkt_rtc_nlri *rtc;
+    size_t rtc_count;
     const uint8_t *raw;
     size_t raw_len;
 } bgpkt_mp_unreach;

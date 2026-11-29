@@ -238,6 +238,9 @@ bgpkt_error bgpkt_update_set_mp_reach_raw(bgpkt_msg *msg, uint16_t afi,
     if ((afi == 1 || afi == 2) && safi == 4) {
         return BGPKT_ERR_INVALID;
     }
+    if (afi == 1 && safi == 132) {
+        return BGPKT_ERR_INVALID;
+    }
     if (bgpkt_mp_has_attr(msg, 14)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
@@ -374,6 +377,9 @@ bgpkt_error bgpkt_update_set_mp_unreach_raw(bgpkt_msg *msg, uint16_t afi,
         return BGPKT_ERR_INVALID;
     }
     if ((afi == 1 || afi == 2) && safi == 4) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (afi == 1 && safi == 132) {
         return BGPKT_ERR_INVALID;
     }
     if (bgpkt_mp_has_attr(msg, 15)) {

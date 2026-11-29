@@ -101,6 +101,24 @@ bgpkt_error bgpkt_update_set_mp_unreach_labeled4(
 bgpkt_error bgpkt_update_set_mp_unreach_labeled6(
     bgpkt_msg *msg, const bgpkt_labeled6_nlri *entries, size_t count);
 
+/* Set MP_REACH_NLRI for RT-Constrain (AFI 1, SAFI 132, RFC 4684):
+ * the next hop is a 4-byte IPv4 address. Each entry is an origin
+ * AS + route target prefix: length 0 is the default/wildcard
+ * membership (origin AS and route target must be zero), any other
+ * length is 32..96 with no bits set past it. An empty entry list
+ * is the End-of-RIB marker. Same duplicate error as
+ * bgpkt_update_set_mp_reach; an all-zero next hop or an invalid
+ * entry fails with BGPKT_ERR_BAD_ATTRIBUTE (or BGPKT_ERR_BAD_PREFIX
+ * for a bad length or trailing bits). */
+bgpkt_error bgpkt_update_set_mp_reach_rtc(
+    bgpkt_msg *msg, const uint8_t *next_hop,
+    const bgpkt_rtc_nlri *entries, size_t count);
+
+/* Set MP_UNREACH_NLRI for RT-Constrain (AFI 1, SAFI 132). Same
+ * errors as bgpkt_update_set_mp_reach_rtc, minus the next hop. */
+bgpkt_error bgpkt_update_set_mp_unreach_rtc(
+    bgpkt_msg *msg, const bgpkt_rtc_nlri *entries, size_t count);
+
 /* Set MP_REACH_NLRI for EVPN (AFI 25, SAFI 70, RFC 7432): the next
  * hop is a 4-byte IPv4 or 16-byte IPv6 address, given by next_hop
  * and next_hop_len. Each route is one of types 1-6 with its typed

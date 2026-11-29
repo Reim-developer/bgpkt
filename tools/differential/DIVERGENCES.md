@@ -51,10 +51,11 @@ three files:
 
 VPNv4/VPNv6 (AFI 1/2, SAFI 128), EVPN (AFI 25, SAFI 70), IPv4
 FlowSpec (AFI 1, SAFI 133), IPv6 FlowSpec (AFI 2, SAFI 133,
-RFC 8956), BGP-LS (AFI 16388, SAFI 71, RFC 9552) and labeled
-unicast (AFI 1/2, SAFI 4, RFC 8277) are parsed typed by both
-implementations now, so their vectors live in `vectors.txt`
-(44 vectors: `vpn_reach4`, `vpn_reach6`,
+RFC 8956), BGP-LS (AFI 16388, SAFI 71, RFC 9552), labeled
+unicast (AFI 1/2, SAFI 4, RFC 8277) and RT-Constrain (AFI 1,
+SAFI 132, RFC 4684) are parsed typed by both implementations
+now, so their vectors live in `vectors.txt`
+(55 vectors: `vpn_reach4`, `vpn_reach6`,
 `vpn_unreach4`, `vpn_unreach6_echoed`, `vpn_reach6_noll`,
 `evpn_reach`, `evpn_unreach`, `evpn_reach_mixed`,
 `flowspec_reach`, `flowspec_unreach`, `flowspec_multi`,
@@ -67,7 +68,10 @@ implementations now, so their vectors live in `vectors.txt`
 `labeled_v6`, `labeled_unreach`, `labeled_unreach_echoed`,
 `labeled_unreach_v6`, `labeled_unreach_zero`, `labeled_nh16`,
 `labeled_nh32`, `labeled_no_bos`, `labeled_short`,
-`labeled_prefix33`, `labeled_truncated`, `labeled_nh8`). The
+`labeled_prefix33`, `labeled_truncated`, `labeled_nh8`,
+`rtc_reach`, `rtc_default`, `rtc_partial`, `rtc_multi`,
+`rtc_unreach`, `rtc_nh16`, `rtc_nh32`, `rtc_len31`, `rtc_len97`,
+`rtc_truncated`, `rtc_trailing`). The
 canonical dump prints VPN label stacks as `label:tc:s` joined by
 `+` (`-` for an empty stack), the RD as 16 hex digits, EVPN routes
 per type (`1:ead`, `2:macip`, `3:imet`, `4:es`, `5:ipprefix`,
@@ -86,7 +90,9 @@ labeled entry prints like a VPN entry minus the RD: label stacks
 as `label:tc:s` joined by `+` (`-` for an empty stack, which is
 what a withdraw reports), then the prefix. A withdraw whose wire
 echoes the announced stack still prints `-`, because the labels
-are discarded on decode.
+are discarded on decode. An RT-Constrain entry prints as
+`origin-as:16-hex-route-target/len`, and the default membership
+as `default`.
 
 Two deliberate gaps remain in the dump:
 
@@ -96,18 +102,22 @@ Two deliberate gaps remain in the dump:
   pinned by unit tests instead (`Evpn.ReachDecodes` asserts
   `evpn_discarded == 1` for `evpn_reach`, which carries an unknown
   type 9 route).
-- BGP-LS VPN (AFI 16388, SAFI 72) and RT-Constrain (AFI 1,
-  SAFI 132) are parsed typed by the oracle but carried raw by
-  bgpkt. A valid vector would decode on both sides but print
-  different dumps, so no such vector can live in any of the
-  three files. The raw-carriage rule itself is witnessed by
-  `mp_reach_raw_bgpls_evpn` in `vectors_lenient.txt`. (IPv6
-  FlowSpec, BGP-LS SAFI 71 and labeled unicast SAFI 4 left this
-  list in v0.5.0: all three are typed now, with
-  `flowspec6_trailing`, `bgpls_trailing`, `labeled_trailing` and
-  `labeled_trailing_v6` in `vectors_strict.txt` witnessing the
-  same trailing-bits divergence as `flowspec_trailing`, and
-  `labeled_zero_nh` witnessing the all-zero next-hop divergence.
+- BGP-LS VPN (AFI 16388, SAFI 72) is parsed typed by the
+  oracle but carried raw by bgpkt. A valid vector would decode
+  on both sides but print different dumps, so no such vector can
+  live in any of the three files. The raw-carriage rule itself
+  is witnessed by `mp_reach_raw_bgpls_evpn` in
+  `vectors_lenient.txt`. (IPv6 FlowSpec, BGP-LS SAFI 71, labeled
+  unicast SAFI 4 and RT-Constrain SAFI 132 left this list in
+  v0.5.0: all four are typed now, with `flowspec6_trailing`,
+  `bgpls_trailing`, `labeled_trailing` and `labeled_trailing_v6`
+  in `vectors_strict.txt` witnessing the same trailing-bits
+  divergence as `flowspec_trailing`, and `labeled_zero_nh`
+  witnessing the all-zero next-hop divergence. RT-Constrain
+  adds no strict vector: the oracle rejects trailing bits too,
+  so `rtc_trailing` lives in `vectors.txt`. The AFI-1-only rule
+  is witnessed by `rtc_v6_raw` in `vectors_lenient.txt`: the
+  oracle rejects (2, 132), bgpkt carries it raw.)
   Two further BGP-LS strict vectors witness decoder strictness
   the oracle does not share: `bgpls_prefix33` and
   `bgpls_prefix_nonminimal`
