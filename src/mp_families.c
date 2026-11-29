@@ -42,7 +42,8 @@ static int mpf_next_hop_is_zero(const uint8_t *nh, size_t len) {
 enum mpf_entries {
     MPF_ENTRIES_VPN4,
     MPF_ENTRIES_VPN6,
-    MPF_ENTRIES_EVPN
+    MPF_ENTRIES_EVPN,
+    MPF_ENTRIES_FLOWSPEC
 };
 
 /* Store one MP attribute for the v0.3.0 families: fill the typed
@@ -77,6 +78,11 @@ static bgpkt_error mpf_store(bgpkt_msg *msg, int reach, uint8_t type,
             rc = bgpkt_msg_add_mp_evpn(
                 msg, reach,
                 &((const bgpkt_evpn_route *)entries)[i]);
+            break;
+        case MPF_ENTRIES_FLOWSPEC:
+            rc = bgpkt_msg_add_mp_flowspec(
+                msg, reach,
+                &((const bgpkt_flowspec_rule *)entries)[i]);
             break;
         }
         if (rc != BGPKT_OK) {
@@ -767,6 +773,327 @@ bgpkt_error bgpkt_update_set_mp_unreach_evpn(bgpkt_msg *msg,
     }
     rc = mpf_store(msg, 0, 15, value, total, 25, 70, NULL, 0,
                    MPF_ENTRIES_EVPN, routes, count);
+    bgpkt_free(&msg->alloc, value);
+    return rc;
+}
+
+/* --- FlowSpec (AFI 1, SAFI 133, RFC 8955) --- */
+
+/* The FlowSpec rule length field is 12 bits (1-byte form below
+ * 0xF0, else 2-byte 0xF000 | length). */
+#define BGPKT_FLOWSPEC_MAX_RULE_LEN 4095
+
+static int flowspec_is_numeric_type(uint8_t type) {
+    return (type >= 3 && type <= 8) || type == 10 || type == 11 ||
+           type == 13;
+}
+
+static int flowspec_is_bitmask_type(uint8_t type) {
+    return type == 9 || type == 12;
+}
+
+/* Minimum value-length code for a numeric value: 0 -> 1 byte,
+ * 1 -> 2, 2 -> 4, 3 -> 8. */
+static uint8_t flowspec_numeric_len_code(uint64_t value) {
+    if (value <= 0xFF) {
+        return 0;
+    }
+    if (value <= 0xFFFF) {
+        return 1;
+    }
+    if (value <= 0xFFFFFFFFu) {
+        return 2;
+    }
+    return 3;
+}
+
+/* Validate one FlowSpec component for a builder: the type is known,
+ * a prefix is IPv4 with a valid length and no trailing bits, and an
+ * op list is non-empty. */
+static bgpkt_error flowspec_component_validate(
+    const bgpkt_flowspec_component *c) {
+    if (c->type == 1 || c->type == 2) {
+        bgpkt_prefix prefix;
+        if (c->prefix_is_v6) {
+            return BGPKT_ERR_BAD_ATTRIBUTE;
+        }
+        memset(&prefix, 0, sizeof(prefix));
+        memcpy(prefix.addr, c->prefix_addr, 4);
+        prefix.len = c->prefix_len;
+        return bgpkt_prefix_validate(&prefix);
+    }
+    if (flowspec_is_numeric_type(c->type)) {
+        if (c->numeric_count == 0 || c->numeric == NULL) {
+            return BGPKT_ERR_BAD_ATTRIBUTE;
+        }
+        return BGPKT_OK;
+    }
+    if (flowspec_is_bitmask_type(c->type)) {
+        if (c->bitmask_count == 0 || c->bitmask == NULL) {
+            return BGPKT_ERR_BAD_ATTRIBUTE;
+        }
+        return BGPKT_OK;
+    }
+    return BGPKT_ERR_INVALID;
+}
+
+/* Wire length of one numeric term (op byte + value). */
+static size_t flowspec_numeric_wire_len(
+    const bgpkt_flowspec_numeric *term) {
+    return 1 +
+           ((size_t)1 << flowspec_numeric_len_code(term->value));
+}
+
+/* Wire length of one bitmask term (op byte + 1 or 2 value bytes). */
+static size_t flowspec_bitmask_wire_len(
+    const bgpkt_flowspec_bitmask *term) {
+    return 1 + (term->value > 0xFF ? 2 : 1);
+}
+
+/* Wire length of one component, excluding no length prefix:
+ * type byte + payload. */
+static size_t flowspec_component_wire_len(
+    const bgpkt_flowspec_component *c) {
+    size_t len = 1;
+    size_t i;
+    if (c->type == 1 || c->type == 2) {
+        return 1 + 1 + (c->prefix_len + 7) / 8;
+    }
+    for (i = 0; i < c->numeric_count; i++) {
+        len += flowspec_numeric_wire_len(&c->numeric[i]);
+    }
+    for (i = 0; i < c->bitmask_count; i++) {
+        len += flowspec_bitmask_wire_len(&c->bitmask[i]);
+    }
+    return len;
+}
+
+/* Wire length of one rule's payload (components only, no length
+ * prefix). */
+static size_t flowspec_rule_wire_len(const bgpkt_flowspec_rule *rule) {
+    size_t len = 0;
+    size_t i;
+    for (i = 0; i < rule->component_count; i++) {
+        len += flowspec_component_wire_len(&rule->components[i]);
+    }
+    return len;
+}
+
+/* Validate one FlowSpec rule for a builder: non-empty, components
+ * strictly ascending by type, each component valid, and the payload
+ * fits the 12-bit length field. */
+static bgpkt_error flowspec_rule_validate(
+    const bgpkt_flowspec_rule *rule) {
+    size_t i;
+    bgpkt_error rc;
+    if (rule->component_count == 0 || rule->components == NULL) {
+        return BGPKT_ERR_INVALID;
+    }
+    for (i = 0; i < rule->component_count; i++) {
+        rc = flowspec_component_validate(&rule->components[i]);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+        if (i > 0 &&
+            rule->components[i - 1].type >= rule->components[i].type) {
+            return BGPKT_ERR_BAD_ATTRIBUTE;
+        }
+    }
+    if (flowspec_rule_wire_len(rule) > BGPKT_FLOWSPEC_MAX_RULE_LEN) {
+        return BGPKT_ERR_BAD_ATTRIBUTE;
+    }
+    return BGPKT_OK;
+}
+
+/* Encode one numeric term at pos; last sets the end-of-list bit.
+ * The and_bit is written verbatim (including on the first term). */
+static size_t flowspec_put_numeric(uint8_t *out, size_t pos,
+                                   const bgpkt_flowspec_numeric *term,
+                                   int last) {
+    uint8_t len_code = flowspec_numeric_len_code(term->value);
+    uint8_t op = (uint8_t)(len_code << 4);
+    size_t value_len = (size_t)1 << len_code;
+    size_t i;
+    if (last) {
+        op |= 0x80;
+    }
+    if (term->and_bit) {
+        op |= 0x40;
+    }
+    if (term->lt) {
+        op |= 0x04;
+    }
+    if (term->gt) {
+        op |= 0x02;
+    }
+    if (term->eq) {
+        op |= 0x01;
+    }
+    out[pos] = op;
+    pos++;
+    for (i = 0; i < value_len; i++) {
+        out[pos + i] =
+            (uint8_t)(term->value >> (8 * (value_len - 1 - i)));
+    }
+    return pos + value_len;
+}
+
+/* Encode one bitmask term at pos; last sets the end-of-list bit. */
+static size_t flowspec_put_bitmask(uint8_t *out, size_t pos,
+                                   const bgpkt_flowspec_bitmask *term,
+                                   int last) {
+    uint8_t op = 0;
+    int two = term->value > 0xFF;
+    if (last) {
+        op |= 0x80;
+    }
+    if (term->and_bit) {
+        op |= 0x40;
+    }
+    if (two) {
+        op |= 0x10;
+    }
+    if (term->not_bit) {
+        op |= 0x02;
+    }
+    if (term->match_bit) {
+        op |= 0x01;
+    }
+    out[pos] = op;
+    if (two) {
+        out[pos + 1] = (uint8_t)(term->value >> 8);
+        out[pos + 2] = (uint8_t)term->value;
+        return pos + 3;
+    }
+    out[pos + 1] = (uint8_t)term->value;
+    return pos + 2;
+}
+
+/* Encode one rule at pos (length prefix + components); returns the
+ * next position. */
+static size_t flowspec_put_rule(uint8_t *value, size_t pos,
+                                const bgpkt_flowspec_rule *rule) {
+    size_t payload_len = flowspec_rule_wire_len(rule);
+    size_t i;
+    size_t j;
+    if (payload_len < 0xF0) {
+        value[pos] = (uint8_t)payload_len;
+        pos++;
+    } else {
+        value[pos] = (uint8_t)(0xF0 | ((payload_len >> 8) & 0x0F));
+        value[pos + 1] = (uint8_t)(payload_len & 0xFF);
+        pos += 2;
+    }
+    for (i = 0; i < rule->component_count; i++) {
+        const bgpkt_flowspec_component *c = &rule->components[i];
+        value[pos] = c->type;
+        pos++;
+        if (c->type == 1 || c->type == 2) {
+            size_t byte_count = (c->prefix_len + 7) / 8;
+            value[pos] = c->prefix_len;
+            memcpy(value + pos + 1, c->prefix_addr, byte_count);
+            pos += 1 + byte_count;
+        } else if (flowspec_is_numeric_type(c->type)) {
+            for (j = 0; j < c->numeric_count; j++) {
+                pos = flowspec_put_numeric(
+                    value, pos, &c->numeric[j],
+                    j + 1 == c->numeric_count);
+            }
+        } else {
+            for (j = 0; j < c->bitmask_count; j++) {
+                pos = flowspec_put_bitmask(
+                    value, pos, &c->bitmask[j],
+                    j + 1 == c->bitmask_count);
+            }
+        }
+    }
+    return pos;
+}
+
+bgpkt_error bgpkt_update_set_mp_reach_flowspec(
+    bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count) {
+    size_t i;
+    size_t total;
+    uint8_t *value;
+    size_t pos;
+    bgpkt_error rc;
+    if (!mpf_is_update(msg)) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (rules == NULL && count != 0) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (mpf_has_attr(msg, 14)) {
+        return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
+    }
+    for (i = 0; i < count; i++) {
+        rc = flowspec_rule_validate(&rules[i]);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+    }
+    total = 4 + 1; /* AFI/SAFI + next-hop length 0 + reserved */
+    for (i = 0; i < count; i++) {
+        size_t payload = flowspec_rule_wire_len(&rules[i]);
+        total += (payload < 0xF0 ? 1 : 2) + payload;
+    }
+    value = (uint8_t *)bgpkt_alloc(&msg->alloc, total);
+    if (value == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    bgpkt_wr_u16(value, 1);
+    value[2] = 133;
+    value[3] = 0;
+    value[4] = 0;
+    pos = 5;
+    for (i = 0; i < count; i++) {
+        pos = flowspec_put_rule(value, pos, &rules[i]);
+    }
+    rc = mpf_store(msg, 1, 14, value, total, 1, 133, NULL, 0,
+                   MPF_ENTRIES_FLOWSPEC, rules, count);
+    bgpkt_free(&msg->alloc, value);
+    return rc;
+}
+
+bgpkt_error bgpkt_update_set_mp_unreach_flowspec(
+    bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count) {
+    size_t i;
+    size_t total;
+    uint8_t *value;
+    size_t pos;
+    bgpkt_error rc;
+    if (!mpf_is_update(msg)) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (rules == NULL && count != 0) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (mpf_has_attr(msg, 15)) {
+        return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
+    }
+    for (i = 0; i < count; i++) {
+        rc = flowspec_rule_validate(&rules[i]);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+    }
+    total = 3;
+    for (i = 0; i < count; i++) {
+        size_t payload = flowspec_rule_wire_len(&rules[i]);
+        total += (payload < 0xF0 ? 1 : 2) + payload;
+    }
+    value = (uint8_t *)bgpkt_alloc(&msg->alloc, total);
+    if (value == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    bgpkt_wr_u16(value, 1);
+    value[2] = 133;
+    pos = 3;
+    for (i = 0; i < count; i++) {
+        pos = flowspec_put_rule(value, pos, &rules[i]);
+    }
+    rc = mpf_store(msg, 0, 15, value, total, 1, 133, NULL, 0,
+                   MPF_ENTRIES_FLOWSPEC, rules, count);
     bgpkt_free(&msg->alloc, value);
     return rc;
 }

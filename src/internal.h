@@ -101,8 +101,10 @@ struct bgpkt_msg {
      * a VPN next hop with two RDs). Exactly one of the NLRI lists is
      * populated: v4 for AFI 1 / SAFI 1, v6 for AFI 2 / SAFI 1, vpn4
      * for AFI 1 / SAFI 128, vpn6 for AFI 2 / SAFI 128, evpn for
-     * AFI 25 / SAFI 70, raw for any other AFI/SAFI. Each VPN entry
-     * owns its label array; EVPN routes are self-contained values.
+     * AFI 25 / SAFI 70, flowspec for AFI 1 / SAFI 133, raw for any
+     * other AFI/SAFI. Each VPN entry owns its label array; EVPN
+     * routes are self-contained values; each FlowSpec rule owns one
+     * block holding its components and their term arrays.
      * evpn_discarded counts EVPN routes discarded as unrecognized
      * types (RFC 7606 section 5.4). */
     int has_mp_reach;
@@ -126,6 +128,11 @@ struct bgpkt_msg {
     size_t mp_reach_evpn_count;
     size_t mp_reach_evpn_cap;
     size_t mp_reach_evpn_discarded;
+    bgpkt_flowspec_rule *mp_reach_flowspec;
+    size_t mp_reach_flowspec_count;
+    size_t mp_reach_flowspec_cap;
+    uint8_t **mp_reach_flowspec_blocks;
+    size_t mp_reach_flowspec_blocks_cap;
     uint8_t *mp_reach_raw;
     size_t mp_reach_raw_len;
     bgpkt_mp_reach mp_reach_view;
@@ -151,6 +158,11 @@ struct bgpkt_msg {
     size_t mp_unreach_evpn_count;
     size_t mp_unreach_evpn_cap;
     size_t mp_unreach_evpn_discarded;
+    bgpkt_flowspec_rule *mp_unreach_flowspec;
+    size_t mp_unreach_flowspec_count;
+    size_t mp_unreach_flowspec_cap;
+    uint8_t **mp_unreach_flowspec_blocks;
+    size_t mp_unreach_flowspec_blocks_cap;
     uint8_t *mp_unreach_raw;
     size_t mp_unreach_raw_len;
     bgpkt_mp_unreach mp_unreach_view;
@@ -167,11 +179,13 @@ struct bgpkt_msg {
 
 /* MP NLRI families (RFC 4760/4364/7432/8955). The classifier decides
  * which typed parser/builder owns an (AFI, SAFI) pair; anything else
- * is carried as validated raw bytes. */
+ * is carried as validated raw bytes. FlowSpec is typed for IPv4
+ * only: (2, 133) stays raw-carried. */
 enum bgpkt_mp_family {
     BGPKT_MP_UNICAST,  /* (1, 1), (2, 1) */
     BGPKT_MP_VPN,      /* (1, 128), (2, 128) */
     BGPKT_MP_EVPN,     /* (25, 70) */
+    BGPKT_MP_FLOWSPEC, /* (1, 133) */
     BGPKT_MP_RAW       /* anything else */
 };
 enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi);
@@ -223,6 +237,10 @@ bgpkt_error bgpkt_msg_add_mp_evpn(bgpkt_msg *msg, int reach,
 /* Count one EVPN route discarded as an unrecognized type (RFC 7606
  * section 5.4). */
 void bgpkt_msg_count_mp_evpn_discarded(bgpkt_msg *msg, int reach);
+/* Append one FlowSpec rule (deep copy: the rule's components and
+ * their term arrays are copied into one owned block). */
+bgpkt_error bgpkt_msg_add_mp_flowspec(bgpkt_msg *msg, int reach,
+                                      const bgpkt_flowspec_rule *rule);
 bgpkt_error bgpkt_msg_set_mp_raw(bgpkt_msg *msg, int reach, uint16_t afi,
                                  uint8_t safi, const uint8_t *nh,
                                  size_t nh_len, const uint8_t *raw,

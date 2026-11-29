@@ -87,10 +87,29 @@ bgpkt_error bgpkt_update_set_mp_unreach_evpn(bgpkt_msg *msg,
                                              const bgpkt_evpn_route *routes,
                                              size_t count);
 
+/* Set MP_REACH_NLRI for IPv4 FlowSpec (AFI 1, SAFI 133, RFC 8955):
+ * the next-hop length is 0 (FlowSpec carries no next hop). Each
+ * rule is an ordered list of components, strictly ascending by type
+ * code, at most one per type, never empty; a rule payload over 4095
+ * bytes cannot be represented and fails with
+ * BGPKT_ERR_BAD_ATTRIBUTE. An empty rule list is the End-of-RIB
+ * marker. Same duplicate error as bgpkt_update_set_mp_reach; an
+ * invalid rule fails with BGPKT_ERR_INVALID (unknown component
+ * type, empty rule) or BGPKT_ERR_BAD_ATTRIBUTE (out-of-order or
+ * duplicate components, empty op list, bad prefix). */
+bgpkt_error bgpkt_update_set_mp_reach_flowspec(
+    bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count);
+
+/* Set MP_UNREACH_NLRI for IPv4 FlowSpec (AFI 1, SAFI 133). Same
+ * errors as bgpkt_update_set_mp_reach_flowspec. */
+bgpkt_error bgpkt_update_set_mp_unreach_flowspec(
+    bgpkt_msg *msg, const bgpkt_flowspec_rule *rules, size_t count);
+
 /* Set MP_REACH_NLRI for any other AFI/SAFI as raw NLRI bytes: the
  * NLRI is stored verbatim and never interpreted. next_hop_len is at
- * most 32. (1, 1), (2, 1), (1, 128), (2, 128) and (25, 70) are
- * rejected: use the typed setters. Same duplicate error as above. */
+ * most 32. (1, 1), (2, 1), (1, 128), (2, 128), (25, 70) and
+ * (1, 133) are rejected: use the typed setters. Same duplicate
+ * error as above. */
 bgpkt_error bgpkt_update_set_mp_reach_raw(bgpkt_msg *msg, uint16_t afi,
                                           uint8_t safi,
                                           const uint8_t *next_hop,
@@ -124,8 +143,8 @@ bgpkt_error bgpkt_update_set_mp_unreach_vpn6(bgpkt_msg *msg,
                                              size_t count);
 
 /* Set MP_UNREACH_NLRI for any other AFI/SAFI as raw NLRI bytes.
- * (1, 1), (2, 1), (1, 128), (2, 128) and (25, 70) are rejected: use
- * the typed setters. */
+ * (1, 1), (2, 1), (1, 128), (2, 128), (25, 70) and (1, 133) are
+ * rejected: use the typed setters. */
 bgpkt_error bgpkt_update_set_mp_unreach_raw(bgpkt_msg *msg, uint16_t afi,
                                             uint8_t safi,
                                             const uint8_t *nlri,

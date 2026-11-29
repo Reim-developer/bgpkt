@@ -858,6 +858,324 @@ static bgpkt_error evpn_parse_nlri(bgpkt_msg *msg, int reach,
     return BGPKT_OK;
 }
 
+/* --- FlowSpec (AFI 1, SAFI 133, RFC 8955) --- */
+
+/* A rule carries at most one component per type code (1..13). */
+#define BGPKT_FLOWSPEC_MAX_COMPONENTS 13
+
+/* Value length in bytes for a numeric/bitmask op byte's length
+ * code (bits 5-4): 0 -> 1, 1 -> 2, 2 -> 4, 3 -> 8. */
+static size_t flowspec_op_value_len(uint8_t op) {
+    return (size_t)1 << ((op >> 4) & 0x03);
+}
+
+/* Parse a numeric-op list at *pos (within v[0..end)); the list ends
+ * at the term with the end-of-list bit. On success *terms_out points
+ * to a heap array of *count_out terms owned by the caller and *pos
+ * advances past the list. On failure the scratch is freed here. */
+static bgpkt_error flowspec_parse_numeric(const uint8_t *v, size_t *pos,
+                                          size_t end,
+                                          const bgpkt_allocator *alloc,
+                                          const bgpkt_flowspec_numeric **terms_out,
+                                          size_t *count_out,
+                                          size_t base_off,
+                                          bgpkt_decode_error *err) {
+    bgpkt_flowspec_numeric *terms;
+    size_t count = 0;
+    size_t cap = (end - *pos) / 2 + 1;
+    size_t p = *pos;
+    terms = (bgpkt_flowspec_numeric *)bgpkt_alloc(
+        alloc, cap * sizeof(*terms));
+    if (terms == NULL) {
+        return fail(err, BGPKT_ERR_NOSPACE, base_off + p,
+                    "out of memory");
+    }
+    for (;;) {
+        uint8_t op;
+        size_t value_len;
+        uint64_t value = 0;
+        size_t i;
+        if (p >= end) {
+            bgpkt_free(alloc, terms);
+            return fail(err, BGPKT_ERR_TRUNCATED, base_off + p,
+                        "FlowSpec numeric list has no end-of-list "
+                        "term");
+        }
+        op = v[p];
+        p++;
+        value_len = flowspec_op_value_len(op);
+        if (p + value_len > end) {
+            bgpkt_free(alloc, terms);
+            return fail(err, BGPKT_ERR_TRUNCATED, base_off + p,
+                        "FlowSpec numeric value truncated");
+        }
+        for (i = 0; i < value_len; i++) {
+            value = (value << 8) | v[p + i];
+        }
+        p += value_len;
+        terms[count].and_bit = (op & 0x40) != 0;
+        terms[count].lt = (op & 0x04) != 0;
+        terms[count].gt = (op & 0x02) != 0;
+        terms[count].eq = (op & 0x01) != 0;
+        terms[count].value = value;
+        count++;
+        if (op & 0x80) {
+            break;
+        }
+    }
+    *terms_out = terms;
+    *count_out = count;
+    *pos = p;
+    return BGPKT_OK;
+}
+
+/* Parse a bitmask-op list: same shape as the numeric list, but the
+ * value is 1 or 2 bytes. A length code for 4 or 8 bytes is malformed
+ * (same as the oracle, which checks truncation first). */
+static bgpkt_error flowspec_parse_bitmask(const uint8_t *v, size_t *pos,
+                                          size_t end,
+                                          const bgpkt_allocator *alloc,
+                                          const bgpkt_flowspec_bitmask **terms_out,
+                                          size_t *count_out,
+                                          size_t base_off,
+                                          bgpkt_decode_error *err) {
+    bgpkt_flowspec_bitmask *terms;
+    size_t count = 0;
+    size_t cap = (end - *pos) / 2 + 1;
+    size_t p = *pos;
+    terms = (bgpkt_flowspec_bitmask *)bgpkt_alloc(
+        alloc, cap * sizeof(*terms));
+    if (terms == NULL) {
+        return fail(err, BGPKT_ERR_NOSPACE, base_off + p,
+                    "out of memory");
+    }
+    for (;;) {
+        uint8_t op;
+        size_t value_len;
+        uint16_t value;
+        if (p >= end) {
+            bgpkt_free(alloc, terms);
+            return fail(err, BGPKT_ERR_TRUNCATED, base_off + p,
+                        "FlowSpec bitmask list has no end-of-list "
+                        "term");
+        }
+        op = v[p];
+        p++;
+        value_len = flowspec_op_value_len(op);
+        if (p + value_len > end) {
+            bgpkt_free(alloc, terms);
+            return fail(err, BGPKT_ERR_TRUNCATED, base_off + p,
+                        "FlowSpec bitmask value truncated");
+        }
+        if (value_len > 2) {
+            bgpkt_free(alloc, terms);
+            return fail(err, BGPKT_ERR_BAD_PREFIX, base_off + p - 1,
+                        "FlowSpec bitmask value length %u is not 1 "
+                        "or 2",
+                        (unsigned)value_len);
+        }
+        value = value_len == 1
+                    ? v[p]
+                    : (uint16_t)(((uint16_t)v[p] << 8) | v[p + 1]);
+        p += value_len;
+        terms[count].and_bit = (op & 0x40) != 0;
+        terms[count].not_bit = (op & 0x02) != 0;
+        terms[count].match_bit = (op & 0x01) != 0;
+        terms[count].value = value;
+        count++;
+        if (op & 0x80) {
+            break;
+        }
+    }
+    *terms_out = terms;
+    *count_out = count;
+    *pos = p;
+    return BGPKT_OK;
+}
+
+/* Parse one IPv4 prefix component (types 1, 2) at *pos: length byte
+ * + ceil(len/8) address bytes. Trailing prefix bits are rejected
+ * (the oracle masks them). */
+static bgpkt_error flowspec_parse_prefix(const uint8_t *v, size_t *pos,
+                                         size_t end, int type,
+                                         bgpkt_flowspec_component *comp,
+                                         size_t base_off,
+                                         bgpkt_decode_error *err) {
+    uint8_t len;
+    size_t byte_count;
+    size_t i;
+    bgpkt_prefix prefix;
+    bgpkt_error rc;
+    if (*pos >= end) {
+        return fail(err, BGPKT_ERR_TRUNCATED, base_off + *pos,
+                    "FlowSpec prefix truncated");
+    }
+    len = v[*pos];
+    if (len > 32) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, base_off + *pos,
+                    "FlowSpec prefix length %u exceeds 32",
+                    (unsigned)len);
+    }
+    byte_count = (len + 7) / 8;
+    if (*pos + 1 + byte_count > end) {
+        return fail(err, BGPKT_ERR_TRUNCATED, base_off + *pos,
+                    "FlowSpec prefix truncated");
+    }
+    memset(&prefix, 0, sizeof(prefix));
+    prefix.len = len;
+    for (i = 0; i < byte_count; i++) {
+        prefix.addr[i] = v[*pos + 1 + i];
+    }
+    rc = bgpkt_prefix_validate(&prefix);
+    if (rc != BGPKT_OK) {
+        return fail(err, rc, base_off + *pos,
+                    "FlowSpec prefix has trailing bits set");
+    }
+    comp->type = (uint8_t)type;
+    memcpy(comp->prefix_addr, prefix.addr, 4);
+    comp->prefix_len = len;
+    comp->prefix_offset = 0;
+    comp->prefix_is_v6 = 0;
+    *pos += 1 + byte_count;
+    return BGPKT_OK;
+}
+
+/* Free the scratch term arrays of a partially built rule. */
+static void flowspec_free_scratch(const bgpkt_allocator *alloc,
+                                  bgpkt_flowspec_component *components,
+                                  size_t component_count) {
+    size_t i;
+    for (i = 0; i < component_count; i++) {
+        bgpkt_free(alloc, (void *)components[i].numeric);
+        bgpkt_free(alloc, (void *)components[i].bitmask);
+    }
+}
+
+/* Parse one FlowSpec rule from v[start..end) and append it to the
+ * message. Components must be strictly ascending by type code and
+ * the rule must not be empty (same as the oracle's validate()). */
+static bgpkt_error flowspec_parse_rule(bgpkt_msg *msg, int reach,
+                                       const uint8_t *v, size_t start,
+                                       size_t end, size_t base_off,
+                                       bgpkt_decode_error *err) {
+    bgpkt_flowspec_component components[BGPKT_FLOWSPEC_MAX_COMPONENTS];
+    size_t component_count = 0;
+    size_t pos = start;
+    bgpkt_flowspec_rule rule;
+    bgpkt_error rc;
+    size_t i;
+    while (pos < end) {
+        int type;
+        bgpkt_flowspec_component *comp;
+        if (component_count >= BGPKT_FLOWSPEC_MAX_COMPONENTS) {
+            rc = fail(err, BGPKT_ERR_BAD_PREFIX, base_off + pos,
+                      "FlowSpec rule has more than 13 components");
+            goto fail;
+        }
+        type = v[pos];
+        comp = &components[component_count];
+        memset(comp, 0, sizeof(*comp));
+        pos++;
+        if (type == 1 || type == 2) {
+            rc = flowspec_parse_prefix(v, &pos, end, type, comp,
+                                       base_off, err);
+            if (rc != BGPKT_OK) {
+                goto fail;
+            }
+        } else if (type == 9 || type == 12) {
+            rc = flowspec_parse_bitmask(v, &pos, end, &msg->alloc,
+                                        &comp->bitmask,
+                                        &comp->bitmask_count, base_off,
+                                        err);
+            if (rc != BGPKT_OK) {
+                goto fail;
+            }
+            comp->type = (uint8_t)type;
+        } else if ((type >= 3 && type <= 8) || type == 10 ||
+                   type == 11 || type == 13) {
+            rc = flowspec_parse_numeric(v, &pos, end, &msg->alloc,
+                                        &comp->numeric,
+                                        &comp->numeric_count, base_off,
+                                        err);
+            if (rc != BGPKT_OK) {
+                goto fail;
+            }
+            comp->type = (uint8_t)type;
+        } else {
+            /* An unknown component type makes the whole NLRI
+             * malformed (RFC 8955 section 4.2): components carry
+             * no length, so the type cannot be skipped. */
+            rc = fail(err, BGPKT_ERR_BAD_PREFIX, base_off + pos - 1,
+                      "FlowSpec component type %d is unknown", type);
+            goto fail;
+        }
+        component_count++;
+    }
+    if (component_count == 0) {
+        return fail(err, BGPKT_ERR_BAD_PREFIX, base_off + start,
+                    "FlowSpec rule has no components");
+    }
+    for (i = 1; i < component_count; i++) {
+        if (components[i - 1].type >= components[i].type) {
+            rc = fail(err, BGPKT_ERR_BAD_PREFIX, base_off + start,
+                      "FlowSpec components out of order");
+            goto fail;
+        }
+    }
+    rule.components = components;
+    rule.component_count = component_count;
+    rc = bgpkt_msg_add_mp_flowspec(msg, reach, &rule);
+    if (rc != BGPKT_OK) {
+        rc = fail(err, rc, base_off + start, "out of memory");
+        goto fail;
+    }
+    flowspec_free_scratch(&msg->alloc, components, component_count);
+    return BGPKT_OK;
+fail:
+    flowspec_free_scratch(&msg->alloc, components, component_count);
+    return rc;
+}
+
+/* Parse the FlowSpec NLRI section: a sequence of rules, each with a
+ * length prefix (1 byte below 0xF0, else 2-byte 0xF000 | length). */
+static bgpkt_error flowspec_parse_nlri(bgpkt_msg *msg, int reach,
+                                       const uint8_t *v, size_t nlri_start,
+                                       size_t vlen, size_t value_off,
+                                       bgpkt_decode_error *err) {
+    size_t pos = nlri_start;
+    while (pos < vlen) {
+        size_t rule_len;
+        size_t consumed;
+        size_t rule_start;
+        bgpkt_error rc;
+        if (v[pos] < 0xF0) {
+            rule_len = v[pos];
+            consumed = 1;
+        } else {
+            if (pos + 1 >= vlen) {
+                return fail(err, BGPKT_ERR_TRUNCATED, value_off + pos,
+                            "FlowSpec rule length truncated");
+            }
+            rule_len =
+                (size_t)(((v[pos] << 8) | v[pos + 1]) & 0x0FFF);
+            consumed = 2;
+        }
+        rule_start = pos + consumed;
+        if (rule_start + rule_len > vlen) {
+            return fail(err, BGPKT_ERR_TRUNCATED, value_off + pos,
+                        "FlowSpec rule truncated: needs %u bytes",
+                        (unsigned)rule_len);
+        }
+        rc = flowspec_parse_rule(msg, reach, v, rule_start,
+                                 rule_start + rule_len, value_off, err);
+        if (rc != BGPKT_OK) {
+            return rc;
+        }
+        pos = rule_start + rule_len;
+    }
+    return BGPKT_OK;
+}
+
 /* Validate one MP_REACH_NLRI value (RFC 4760 section 3) and record
  * the typed view in the message. value_off is the offset of the
  * value bytes in the input. */
@@ -935,6 +1253,15 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
                         "MP_REACH_NLRI VPN next-hop Route "
                         "Distinguisher must be zero");
         }
+    } else if (family == BGPKT_MP_FLOWSPEC) {
+        /* FlowSpec carries no next hop (same as the oracle): the
+         * next-hop length is 0. */
+        if (nh_len != 0) {
+            return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 3,
+                        "MP_REACH_NLRI FlowSpec next-hop length %u is "
+                        "not 0",
+                        (unsigned)nh_len);
+        }
     } else {
         /* EVPN next hop (same as the oracle): 4 or 16 bytes. */
         if (nh_len != 4 && nh_len != 16) {
@@ -947,7 +1274,8 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
     /* The next-hop rules are the same as for the NEXT_HOP attribute
      * (RFC 4760 section 3): an all-zero next hop is rejected, like
      * 0.0.0.0 for NEXT_HOP. The reserved byte is ignored on receipt
-     * (RFC 4760: set to 0, SHOULD be ignored). */
+     * (RFC 4760: set to 0, SHOULD be ignored). FlowSpec has no next
+     * hop, so the check is skipped when the length is 0. */
     {
         size_t i;
         int all_zero = 1;
@@ -957,7 +1285,7 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
                 break;
             }
         }
-        if (all_zero) {
+        if (nh_len > 0 && all_zero) {
             return fail(err, BGPKT_ERR_BAD_ATTRIBUTE, value_off + 4,
                         "MP_REACH_NLRI next hop must not be all zero");
         }
@@ -969,6 +1297,10 @@ static bgpkt_error decode_mp_reach(bgpkt_msg *msg, const uint8_t *v,
     if (family == BGPKT_MP_EVPN) {
         return evpn_parse_nlri(msg, 1, v, nlri_start, vlen, value_off,
                                err);
+    }
+    if (family == BGPKT_MP_FLOWSPEC) {
+        return flowspec_parse_nlri(msg, 1, v, nlri_start, vlen,
+                                   value_off, err);
     }
     pos = nlri_start;
     while (pos < vlen) {
@@ -1060,6 +1392,9 @@ static bgpkt_error decode_mp_unreach(bgpkt_msg *msg, const uint8_t *v,
     }
     if (family == BGPKT_MP_EVPN) {
         return evpn_parse_nlri(msg, 0, v, 3, vlen, value_off, err);
+    }
+    if (family == BGPKT_MP_FLOWSPEC) {
+        return flowspec_parse_nlri(msg, 0, v, 3, vlen, value_off, err);
     }
     pos = 3;
     while (pos < vlen) {

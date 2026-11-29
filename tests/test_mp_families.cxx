@@ -1,7 +1,7 @@
-/* bgpkt VPN and EVPN MP-BGP tests (AFI 1/2, SAFI 128, RFC 4364 /
- * RFC 8277; AFI 25, SAFI 70, RFC 7432 / RFC 9136 / RFC 9251):
- * decode, accessors, encode round-trip, builders, and the
- * hostile-input rejections. */
+/* bgpkt VPN, EVPN and FlowSpec MP-BGP tests (AFI 1/2, SAFI 128,
+ * RFC 4364 / RFC 8277; AFI 25, SAFI 70, RFC 7432 / RFC 9136 /
+ * RFC 9251; AFI 1, SAFI 133, RFC 8955): decode, accessors, encode
+ * round-trip, builders, and the hostile-input rejections. */
 #include <cstring>
 #include <vector>
 
@@ -743,16 +743,17 @@ TEST(Vpn, SetReachRawRejectsVpn) {
               BGPKT_ERR_INVALID);
     /* A 49-byte next hop exceeds the raw setter's 32-byte cap. */
     uint8_t big_nh[49] = {0};
-    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 1, 133, big_nh, 49,
+    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 2, 133, big_nh, 49,
                                             nlri, 3),
               BGPKT_ERR_INVALID);
-    /* FlowSpec (1, 133) is still raw-carried in this commit. */
-    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 1, 133, nh, 4, nlri,
+    /* IPv6 FlowSpec (2, 133) is still raw-carried: only (1, 133)
+     * is typed. */
+    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 2, 133, nh, 4, nlri,
                                             3),
               BGPKT_OK);
     const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
     ASSERT_NE(reach, nullptr);
-    EXPECT_EQ(reach->afi, 1);
+    EXPECT_EQ(reach->afi, 2);
     EXPECT_EQ(reach->safi, 133);
     EXPECT_EQ(reach->raw_len, 3u);
     bgpkt_msg_free(msg);
@@ -767,7 +768,8 @@ TEST(Vpn, SetUnreachRawRejectsVpn) {
               BGPKT_ERR_INVALID);
     EXPECT_EQ(bgpkt_update_set_mp_unreach_raw(msg, 2, 128, nlri, 3),
               BGPKT_ERR_INVALID);
-    EXPECT_EQ(bgpkt_update_set_mp_unreach_raw(msg, 1, 133, nlri, 3),
+    /* IPv6 FlowSpec (2, 133) is still raw-carried. */
+    EXPECT_EQ(bgpkt_update_set_mp_unreach_raw(msg, 2, 133, nlri, 3),
               BGPKT_OK);
     bgpkt_msg_free(msg);
 }
@@ -1305,6 +1307,491 @@ TEST(Evpn, SetReachEmptyIsEndOfRib) {
     bgpkt_msg *msg2 = DecodeOkVec(Encode(msg));
     ASSERT_NE(msg2, nullptr);
     EXPECT_NE(bgpkt_update_mp_reach(msg2), nullptr);
+    bgpkt_msg_free(msg);
+    bgpkt_msg_free(msg2);
+}
+
+/* --- FlowSpec --- */
+
+namespace {
+
+bgpkt_flowspec_component FsPrefix(uint8_t type, uint8_t len, uint8_t a,
+                                 uint8_t b, uint8_t c, uint8_t d) {
+    bgpkt_flowspec_component comp;
+    memset(&comp, 0, sizeof(comp));
+    comp.type = type;
+    comp.prefix_addr[0] = a;
+    comp.prefix_addr[1] = b;
+    comp.prefix_addr[2] = c;
+    comp.prefix_addr[3] = d;
+    comp.prefix_len = len;
+    return comp;
+}
+
+bgpkt_flowspec_numeric FsNum(int and_bit, int lt, int gt, int eq,
+                             uint64_t value) {
+    bgpkt_flowspec_numeric term;
+    term.and_bit = and_bit;
+    term.lt = lt;
+    term.gt = gt;
+    term.eq = eq;
+    term.value = value;
+    return term;
+}
+
+bgpkt_flowspec_bitmask FsMask(int and_bit, int not_bit, int match_bit,
+                              uint16_t value) {
+    bgpkt_flowspec_bitmask term;
+    term.and_bit = and_bit;
+    term.not_bit = not_bit;
+    term.match_bit = match_bit;
+    term.value = value;
+    return term;
+}
+
+bgpkt_flowspec_component FsNumeric(
+    uint8_t type, const bgpkt_flowspec_numeric *terms, size_t count) {
+    bgpkt_flowspec_component comp;
+    memset(&comp, 0, sizeof(comp));
+    comp.type = type;
+    comp.numeric = terms;
+    comp.numeric_count = count;
+    return comp;
+}
+
+bgpkt_flowspec_component FsBitmask(
+    uint8_t type, const bgpkt_flowspec_bitmask *terms, size_t count) {
+    bgpkt_flowspec_component comp;
+    memset(&comp, 0, sizeof(comp));
+    comp.type = type;
+    comp.bitmask = terms;
+    comp.bitmask_count = count;
+    return comp;
+}
+
+/* One FlowSpec rule on the wire: 1-byte length prefix + payload. */
+std::vector<uint8_t> FsRuleWire(const std::vector<uint8_t> &payload) {
+    std::vector<uint8_t> out = {static_cast<uint8_t>(payload.size())};
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+/* One FlowSpec MP_REACH attribute value: AFI 1, SAFI 133, no next
+ * hop, then the given NLRI bytes. */
+std::vector<uint8_t> FsReachValue(const std::vector<uint8_t> &nlri) {
+    return MpReachValue(1, 133, {}, nlri);
+}
+
+/* A complete UPDATE with ORIGIN + AS_PATH + the given FlowSpec
+ * MP_REACH value. */
+std::vector<uint8_t> FsReachUpdate(const std::vector<uint8_t> &nlri) {
+    return MakeUpdate(
+        Concat3(Origin(), AsPath(), Attr(0x80, 14, FsReachValue(nlri))));
+}
+
+void ExpectNumeric(const bgpkt_flowspec_numeric &term, int and_bit,
+                   int lt, int gt, int eq, uint64_t value) {
+    EXPECT_EQ(term.and_bit, and_bit);
+    EXPECT_EQ(term.lt, lt);
+    EXPECT_EQ(term.gt, gt);
+    EXPECT_EQ(term.eq, eq);
+    EXPECT_EQ(term.value, value);
+}
+
+void ExpectBitmask(const bgpkt_flowspec_bitmask &term, int and_bit,
+                   int not_bit, int match_bit, uint16_t value) {
+    EXPECT_EQ(term.and_bit, and_bit);
+    EXPECT_EQ(term.not_bit, not_bit);
+    EXPECT_EQ(term.match_bit, match_bit);
+    EXPECT_EQ(term.value, value);
+}
+
+}  // namespace
+
+TEST(Flowspec, ReachDecodes) {
+    bgpkt_msg *msg = DecodeOk(kUpdateMpReachFlowspec,
+                              sizeof(kUpdateMpReachFlowspec));
+    ASSERT_NE(msg, nullptr);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
+    ASSERT_NE(reach, nullptr);
+    EXPECT_EQ(reach->afi, 1);
+    EXPECT_EQ(reach->safi, 133);
+    EXPECT_EQ(reach->next_hop, nullptr);
+    EXPECT_EQ(reach->next_hop_len, 0u);
+    EXPECT_EQ(reach->link_local_next_hop, nullptr);
+    ASSERT_NE(reach->flowspec, nullptr);
+    ASSERT_EQ(reach->flowspec_count, 2u);
+    const bgpkt_flowspec_rule *rules = reach->flowspec;
+
+    ASSERT_EQ(rules[0].component_count, 5u);
+    const bgpkt_flowspec_component *c = rules[0].components;
+    EXPECT_EQ(c[0].type, 1);
+    EXPECT_EQ(c[0].prefix_len, 24);
+    EXPECT_EQ(c[0].prefix_addr[0], 0xC6);
+    EXPECT_EQ(c[0].prefix_addr[1], 0x33);
+    EXPECT_EQ(c[0].prefix_addr[2], 0x64);
+    EXPECT_EQ(c[1].type, 2);
+    EXPECT_EQ(c[1].prefix_len, 24);
+    EXPECT_EQ(c[1].prefix_addr[0], 0xCB);
+    EXPECT_EQ(c[1].prefix_addr[2], 0x71);
+    EXPECT_EQ(c[2].type, 3);
+    ASSERT_EQ(c[2].numeric_count, 1u);
+    ExpectNumeric(c[2].numeric[0], 0, 0, 0, 1, 6);
+    EXPECT_EQ(c[3].type, 5);
+    ASSERT_EQ(c[3].numeric_count, 1u);
+    ExpectNumeric(c[3].numeric[0], 0, 0, 0, 1, 80);
+    EXPECT_EQ(c[4].type, 9);
+    ASSERT_EQ(c[4].bitmask_count, 1u);
+    ExpectBitmask(c[4].bitmask[0], 0, 0, 1, 0x02);
+
+    ASSERT_EQ(rules[1].component_count, 3u);
+    c = rules[1].components;
+    EXPECT_EQ(c[0].type, 1);
+    EXPECT_EQ(c[0].prefix_len, 25);
+    EXPECT_EQ(c[0].prefix_addr[0], 0xC0);
+    EXPECT_EQ(c[0].prefix_addr[2], 0x02);
+    EXPECT_EQ(c[1].type, 10);
+    ASSERT_EQ(c[1].numeric_count, 1u);
+    ExpectNumeric(c[1].numeric[0], 0, 0, 1, 0, 1000);
+    EXPECT_EQ(c[2].type, 12);
+    ASSERT_EQ(c[2].bitmask_count, 1u);
+    ExpectBitmask(c[2].bitmask[0], 0, 0, 0, 0x01);
+
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpReachFlowspec,
+                                   kUpdateMpReachFlowspec +
+                                       sizeof(kUpdateMpReachFlowspec)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Flowspec, UnreachDecodes) {
+    bgpkt_msg *msg = DecodeOk(kUpdateMpUnreachFlowspec,
+                              sizeof(kUpdateMpUnreachFlowspec));
+    ASSERT_NE(msg, nullptr);
+    const bgpkt_mp_unreach *unreach = bgpkt_update_mp_unreach(msg);
+    ASSERT_NE(unreach, nullptr);
+    EXPECT_EQ(unreach->afi, 1);
+    EXPECT_EQ(unreach->safi, 133);
+    ASSERT_NE(unreach->flowspec, nullptr);
+    ASSERT_EQ(unreach->flowspec_count, 1u);
+    const bgpkt_flowspec_rule *rules = unreach->flowspec;
+    ASSERT_EQ(rules[0].component_count, 2u);
+    const bgpkt_flowspec_component *c = rules[0].components;
+    EXPECT_EQ(c[0].type, 1);
+    EXPECT_EQ(c[0].prefix_len, 24);
+    EXPECT_EQ(c[0].prefix_addr[0], 0xC6);
+    EXPECT_EQ(c[1].type, 3);
+    ASSERT_EQ(c[1].numeric_count, 1u);
+    ExpectNumeric(c[1].numeric[0], 0, 0, 0, 1, 17);
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpUnreachFlowspec,
+                                   kUpdateMpUnreachFlowspec +
+                                       sizeof(kUpdateMpUnreachFlowspec)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Flowspec, ReachNhLen4Rejected) {
+    /* FlowSpec carries no next hop: a 4-byte next hop is rejected.
+     * The NH-len byte is at value offset 3; the MP_REACH value
+     * starts at 39. */
+    std::vector<uint8_t> nlri = FsRuleWire(
+        {0x01, 0x18, 0xC6, 0x33, 0x64, 0x03, 0x81, 0x06});
+    std::vector<uint8_t> attrs = Concat3(
+        Origin(), AsPath(),
+        Attr(0x80, 14,
+             MpReachValue(1, 133, {0x0A, 0x00, 0x00, 0x01}, nlri)));
+    DecodeFailsAt(MakeUpdate(attrs), BGPKT_ERR_BAD_ATTRIBUTE, 42);
+}
+
+TEST(Flowspec, ReachOutOfOrder) {
+    /* Destination port (5) before IP protocol (3). The rule starts
+     * at value offset 6; the MP_REACH value starts at 39. */
+    std::vector<uint8_t> payload = {0x05, 0x81, 0x50,
+                                    0x03, 0x81, 0x06};
+    DecodeFailsAt(FsReachUpdate(FsRuleWire(payload)),
+                  BGPKT_ERR_BAD_PREFIX, 45);
+}
+
+TEST(Flowspec, ReachDuplicateType) {
+    /* Two IP protocol (3) components. */
+    std::vector<uint8_t> payload = {0x03, 0x81, 0x06,
+                                    0x03, 0x81, 0x11};
+    DecodeFailsAt(FsReachUpdate(FsRuleWire(payload)),
+                  BGPKT_ERR_BAD_PREFIX, 45);
+}
+
+TEST(Flowspec, ReachUnknownComponent) {
+    /* Component type 14 cannot be skipped: components carry no
+     * length. */
+    std::vector<uint8_t> payload = {0x0E, 0x00};
+    DecodeFailsAt(FsReachUpdate(FsRuleWire(payload)),
+                  BGPKT_ERR_BAD_PREFIX, 45);
+}
+
+TEST(Flowspec, ReachEmptyRule) {
+    /* A zero-length rule has no components. */
+    std::vector<uint8_t> nlri = {0x00};
+    DecodeFailsAt(FsReachUpdate(nlri), BGPKT_ERR_BAD_PREFIX, 45);
+}
+
+TEST(Flowspec, ReachTruncatedRule) {
+    /* The rule length prefix claims 20 bytes; only 5 follow. */
+    std::vector<uint8_t> nlri = {0x14, 0x01, 0x18, 0xC6, 0x33, 0x64};
+    DecodeFailsAt(FsReachUpdate(nlri), BGPKT_ERR_TRUNCATED, 44);
+}
+
+TEST(Flowspec, ReachNumericNoEndOfList) {
+    /* The numeric list ends with the rule, without an end-of-list
+     * term. */
+    std::vector<uint8_t> payload = {0x03, 0x01, 0x06};
+    DecodeFailsAt(FsReachUpdate(FsRuleWire(payload)),
+                  BGPKT_ERR_TRUNCATED, 48);
+}
+
+TEST(Flowspec, ReachBitmaskBadLength) {
+    /* A bitmask term with length code 2 (4-byte value) is malformed. */
+    std::vector<uint8_t> payload = {0x09, 0xA0, 0x00, 0x00, 0x00, 0x00};
+    DecodeFailsAt(FsReachUpdate(FsRuleWire(payload)),
+                  BGPKT_ERR_BAD_PREFIX, 46);
+}
+
+TEST(Flowspec, ReachPrefixLen33) {
+    std::vector<uint8_t> payload = {0x01, 0x21, 0xC0, 0x00, 0x02, 0x00};
+    DecodeFailsAt(FsReachUpdate(FsRuleWire(payload)),
+                  BGPKT_ERR_BAD_PREFIX, 46);
+}
+
+TEST(Flowspec, ReachPrefixTrailingBits) {
+    /* 192.0.2.64/25: a bit beyond /25 is set. */
+    std::vector<uint8_t> payload = {0x01, 0x19, 0xC0, 0x00, 0x02, 0x40};
+    DecodeFailsAt(FsReachUpdate(FsRuleWire(payload)),
+                  BGPKT_ERR_BAD_PREFIX, 46);
+}
+
+TEST(Flowspec, ReachMissingOrigin) {
+    /* MP_REACH with NLRI but no ORIGIN. The attribute block ends at
+     * offset 46 (9-byte AS_PATH + 14-byte MP_REACH after the 23-byte
+     * header). */
+    std::vector<uint8_t> nlri = FsRuleWire(
+        {0x01, 0x18, 0xC6, 0x33, 0x64});
+    std::vector<uint8_t> attrs = Concat(
+        AsPath(), Attr(0x80, 14, FsReachValue(nlri)));
+    DecodeFailsAt(MakeUpdate(attrs), BGPKT_ERR_BAD_ATTRIBUTE, 46);
+}
+
+TEST(Flowspec, SetReachFlowspec) {
+    bgpkt_flowspec_numeric proto = FsNum(0, 0, 0, 1, 6);
+    bgpkt_flowspec_numeric dport = FsNum(0, 0, 0, 1, 80);
+    bgpkt_flowspec_bitmask tcp = FsMask(0, 0, 1, 0x02);
+    bgpkt_flowspec_numeric plen = FsNum(0, 0, 1, 0, 1000);
+    bgpkt_flowspec_bitmask frag = FsMask(0, 0, 0, 0x01);
+    bgpkt_flowspec_component rule1[5];
+    bgpkt_flowspec_component rule2[3];
+    rule1[0] = FsPrefix(1, 24, 0xC6, 0x33, 0x64, 0x00);
+    rule1[1] = FsPrefix(2, 24, 0xCB, 0x00, 0x71, 0x00);
+    rule1[2] = FsNumeric(3, &proto, 1);
+    rule1[3] = FsNumeric(5, &dport, 1);
+    rule1[4] = FsBitmask(9, &tcp, 1);
+    rule2[0] = FsPrefix(1, 25, 0xC0, 0x00, 0x02, 0x00);
+    rule2[1] = FsNumeric(10, &plen, 1);
+    rule2[2] = FsBitmask(12, &frag, 1);
+    bgpkt_flowspec_rule rules[2];
+    rules[0].components = rule1;
+    rules[0].component_count = 5;
+    rules[1].components = rule2;
+    rules[1].component_count = 3;
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    ASSERT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, rules, 2),
+              BGPKT_OK);
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpReachFlowspec,
+                                   kUpdateMpReachFlowspec +
+                                       sizeof(kUpdateMpReachFlowspec)));
+    /* Round-trips through decode with the same typed view. */
+    std::vector<uint8_t> wire = Encode(msg);
+    bgpkt_msg *msg2 = DecodeOkVec(wire);
+    ASSERT_NE(msg2, nullptr);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg2);
+    ASSERT_NE(reach, nullptr);
+    ASSERT_EQ(reach->flowspec_count, 2u);
+    EXPECT_EQ(reach->flowspec[1].components[1].numeric[0].value, 1000u);
+    bgpkt_msg_free(msg);
+    bgpkt_msg_free(msg2);
+}
+
+TEST(Flowspec, SetUnreachFlowspec) {
+    bgpkt_flowspec_numeric proto = FsNum(0, 0, 0, 1, 17);
+    bgpkt_flowspec_component rule[2];
+    rule[0] = FsPrefix(1, 24, 0xC6, 0x33, 0x64, 0x00);
+    rule[1] = FsNumeric(3, &proto, 1);
+    bgpkt_flowspec_rule rules[1];
+    rules[0].components = rule;
+    rules[0].component_count = 2;
+    bgpkt_msg *msg = nullptr;
+    ASSERT_EQ(bgpkt_msg_new_update(nullptr, &msg), BGPKT_OK);
+    ASSERT_NE(msg, nullptr);
+    ASSERT_EQ(bgpkt_update_set_mp_unreach_flowspec(msg, rules, 1),
+              BGPKT_OK);
+    EXPECT_EQ(Encode(msg),
+              std::vector<uint8_t>(kUpdateMpUnreachFlowspec,
+                                   kUpdateMpUnreachFlowspec +
+                                       sizeof(kUpdateMpUnreachFlowspec)));
+    bgpkt_msg_free(msg);
+}
+
+TEST(Flowspec, SetReachDuplicate) {
+    bgpkt_flowspec_numeric proto = FsNum(0, 0, 0, 1, 6);
+    bgpkt_flowspec_component rule[2];
+    rule[0] = FsPrefix(1, 24, 0xC6, 0x33, 0x64, 0x00);
+    rule[1] = FsNumeric(3, &proto, 1);
+    bgpkt_flowspec_rule rules[1];
+    rules[0].components = rule;
+    rules[0].component_count = 2;
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    ASSERT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, rules, 1),
+              BGPKT_OK);
+    EXPECT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, rules, 1),
+              BGPKT_ERR_DUPLICATE_ATTRIBUTE);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Flowspec, SetReachBadRules) {
+    bgpkt_flowspec_numeric proto = FsNum(0, 0, 0, 1, 6);
+    bgpkt_flowspec_numeric proto2 = FsNum(0, 0, 0, 1, 17);
+    bgpkt_flowspec_component rule[3];
+    bgpkt_flowspec_rule bad;
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+
+    /* Unknown component type. */
+    rule[0] = FsPrefix(1, 24, 0xC6, 0x33, 0x64, 0x00);
+    memset(&rule[1], 0, sizeof(rule[1]));
+    rule[1].type = 14;
+    bad.components = rule;
+    bad.component_count = 2;
+    EXPECT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, &bad, 1),
+              BGPKT_ERR_INVALID);
+
+    /* Empty rule. */
+    bad.components = rule;
+    bad.component_count = 0;
+    EXPECT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, &bad, 1),
+              BGPKT_ERR_INVALID);
+
+    /* Out-of-order components. */
+    rule[0] = FsNumeric(3, &proto, 1);
+    rule[1] = FsPrefix(1, 24, 0xC6, 0x33, 0x64, 0x00);
+    bad.components = rule;
+    bad.component_count = 2;
+    EXPECT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, &bad, 1),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+
+    /* Duplicate component type. */
+    rule[0] = FsNumeric(3, &proto, 1);
+    rule[1] = FsNumeric(3, &proto2, 1);
+    bad.components = rule;
+    bad.component_count = 2;
+    EXPECT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, &bad, 1),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+
+    /* Empty numeric list. */
+    rule[0] = FsPrefix(1, 24, 0xC6, 0x33, 0x64, 0x00);
+    rule[1] = FsNumeric(3, NULL, 0);
+    bad.components = rule;
+    bad.component_count = 2;
+    EXPECT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, &bad, 1),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+
+    /* IPv6 prefix in the IPv4-only setter. */
+    rule[0] = FsPrefix(1, 24, 0xC6, 0x33, 0x64, 0x00);
+    rule[0].prefix_is_v6 = 1;
+    rule[1] = FsNumeric(3, &proto, 1);
+    bad.components = rule;
+    bad.component_count = 2;
+    EXPECT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, &bad, 1),
+              BGPKT_ERR_BAD_ATTRIBUTE);
+
+    /* Trailing bits in the prefix. */
+    rule[0] = FsPrefix(1, 25, 0xC0, 0x00, 0x02, 0x40);
+    rule[1] = FsNumeric(3, &proto, 1);
+    bad.components = rule;
+    bad.component_count = 2;
+    EXPECT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, &bad, 1),
+              BGPKT_ERR_BAD_PREFIX);
+
+    /* Prefix length over 32. */
+    rule[0] = FsPrefix(1, 33, 0xC0, 0x00, 0x02, 0x00);
+    rule[1] = FsNumeric(3, &proto, 1);
+    bad.components = rule;
+    bad.component_count = 2;
+    EXPECT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, &bad, 1),
+              BGPKT_ERR_BAD_PREFIX);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Flowspec, SetReachRawRejectsFlowspec) {
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    const uint8_t nlri[2] = {1, 0};
+    EXPECT_EQ(bgpkt_update_set_mp_reach_raw(msg, 1, 133, NULL, 0, nlri,
+                                            sizeof(nlri)),
+              BGPKT_ERR_INVALID);
+    EXPECT_EQ(bgpkt_update_set_mp_unreach_raw(msg, 1, 133, nlri,
+                                              sizeof(nlri)),
+              BGPKT_ERR_INVALID);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Flowspec, SetReachEmptyIsEndOfRib) {
+    bgpkt_msg *msg = nullptr;
+    ASSERT_EQ(bgpkt_msg_new_update(nullptr, &msg), BGPKT_OK);
+    ASSERT_NE(msg, nullptr);
+    ASSERT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, NULL, 0),
+              BGPKT_OK);
+    bgpkt_msg *msg2 = DecodeOkVec(Encode(msg));
+    ASSERT_NE(msg2, nullptr);
+    EXPECT_NE(bgpkt_update_mp_reach(msg2), nullptr);
+    bgpkt_msg_free(msg);
+    bgpkt_msg_free(msg2);
+}
+
+TEST(Flowspec, SetReachLongRuleTwoByteLength) {
+    /* 120 port terms: the rule payload is 241 bytes, so the length
+     * prefix is the 2-byte 0xF000 | 241 form. */
+    bgpkt_flowspec_numeric terms[120];
+    bgpkt_flowspec_component rule[1];
+    bgpkt_flowspec_rule rules[1];
+    size_t i;
+    for (i = 0; i < 120; i++) {
+        terms[i] = FsNum(0, 0, 0, 1, i);
+    }
+    rule[0] = FsNumeric(4, terms, 120);
+    rules[0].components = rule;
+    rules[0].component_count = 1;
+    bgpkt_msg *msg = NewUpdateWithOriginAsPath();
+    ASSERT_NE(msg, nullptr);
+    ASSERT_EQ(bgpkt_update_set_mp_reach_flowspec(msg, rules, 1),
+              BGPKT_OK);
+    std::vector<uint8_t> wire = Encode(msg);
+    /* The 2-byte length prefix 0xF0 0xF1 sits at the start of the
+     * NLRI: header 23 + ORIGIN 4 + AS_PATH 9 + attr header 3 +
+     * value header 5. */
+    ASSERT_GT(wire.size(), 46u);
+    EXPECT_EQ(wire[44], 0xF0);
+    EXPECT_EQ(wire[45], 0xF1);
+    bgpkt_msg *msg2 = DecodeOkVec(wire);
+    ASSERT_NE(msg2, nullptr);
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg2);
+    ASSERT_NE(reach, nullptr);
+    ASSERT_EQ(reach->flowspec_count, 1u);
+    ASSERT_EQ(reach->flowspec[0].component_count, 1u);
+    ASSERT_EQ(reach->flowspec[0].components[0].numeric_count, 120u);
+    EXPECT_EQ(reach->flowspec[0].components[0].numeric[0].value, 0u);
+    EXPECT_EQ(reach->flowspec[0].components[0].numeric[119].value,
+              119u);
+    EXPECT_EQ(Encode(msg2), wire);
     bgpkt_msg_free(msg);
     bgpkt_msg_free(msg2);
 }

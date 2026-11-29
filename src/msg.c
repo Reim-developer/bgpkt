@@ -282,6 +282,9 @@ enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi) {
     if (afi == 25 && safi == 70) {
         return BGPKT_MP_EVPN;
     }
+    if (afi == 1 && safi == 133) {
+        return BGPKT_MP_FLOWSPEC;
+    }
     return BGPKT_MP_RAW;
 }
 
@@ -322,6 +325,9 @@ static void sync_mp_reach_view(bgpkt_msg *msg) {
         msg->mp_reach_evpn_count > 0 ? msg->mp_reach_evpn : NULL;
     view->evpn_count = msg->mp_reach_evpn_count;
     view->evpn_discarded = msg->mp_reach_evpn_discarded;
+    view->flowspec =
+        msg->mp_reach_flowspec_count > 0 ? msg->mp_reach_flowspec : NULL;
+    view->flowspec_count = msg->mp_reach_flowspec_count;
     view->raw = msg->mp_reach_raw_len > 0 ? msg->mp_reach_raw : NULL;
     view->raw_len = msg->mp_reach_raw_len;
 }
@@ -344,6 +350,10 @@ static void sync_mp_unreach_view(bgpkt_msg *msg) {
         msg->mp_unreach_evpn_count > 0 ? msg->mp_unreach_evpn : NULL;
     view->evpn_count = msg->mp_unreach_evpn_count;
     view->evpn_discarded = msg->mp_unreach_evpn_discarded;
+    view->flowspec =
+        msg->mp_unreach_flowspec_count > 0 ? msg->mp_unreach_flowspec
+                                           : NULL;
+    view->flowspec_count = msg->mp_unreach_flowspec_count;
     view->raw =
         msg->mp_unreach_raw_len > 0 ? msg->mp_unreach_raw : NULL;
     view->raw_len = msg->mp_unreach_raw_len;
@@ -553,6 +563,124 @@ bgpkt_error bgpkt_msg_add_mp_evpn(bgpkt_msg *msg, int reach,
     return BGPKT_OK;
 }
 
+/* Append one FlowSpec rule (deep copy into one owned block holding
+ * the components and their term arrays). */
+bgpkt_error bgpkt_msg_add_mp_flowspec(bgpkt_msg *msg, int reach,
+                                      const bgpkt_flowspec_rule *rule) {
+    bgpkt_flowspec_rule **list;
+    size_t *count;
+    size_t *cap;
+    uint8_t ***blocks;
+    size_t *blocks_cap;
+    size_t i;
+    size_t block_size;
+    uint8_t *block;
+    uint8_t *pos;
+    bgpkt_flowspec_component *components;
+    bgpkt_flowspec_rule *grown;
+    uint8_t **grown_blocks;
+    if (rule->component_count == 0) {
+        return BGPKT_ERR_INVALID;
+    }
+    if (reach) {
+        list = &msg->mp_reach_flowspec;
+        count = &msg->mp_reach_flowspec_count;
+        cap = &msg->mp_reach_flowspec_cap;
+        blocks = &msg->mp_reach_flowspec_blocks;
+        blocks_cap = &msg->mp_reach_flowspec_blocks_cap;
+    } else {
+        list = &msg->mp_unreach_flowspec;
+        count = &msg->mp_unreach_flowspec_count;
+        cap = &msg->mp_unreach_flowspec_cap;
+        blocks = &msg->mp_unreach_flowspec_blocks;
+        blocks_cap = &msg->mp_unreach_flowspec_blocks_cap;
+    }
+    /* Block layout: the components array, then each component's
+     * numeric term array, then each component's bitmask term array. */
+    block_size = rule->component_count * sizeof(*components);
+    for (i = 0; i < rule->component_count; i++) {
+        block_size += rule->components[i].numeric_count *
+                      sizeof(bgpkt_flowspec_numeric);
+        block_size += rule->components[i].bitmask_count *
+                      sizeof(bgpkt_flowspec_bitmask);
+    }
+    block = (uint8_t *)bgpkt_alloc(&msg->alloc, block_size);
+    if (block == NULL) {
+        return BGPKT_ERR_NOSPACE;
+    }
+    components = (bgpkt_flowspec_component *)block;
+    pos = block + rule->component_count * sizeof(*components);
+    for (i = 0; i < rule->component_count; i++) {
+        const bgpkt_flowspec_component *src = &rule->components[i];
+        size_t bytes;
+        components[i] = *src;
+        if (src->numeric_count > 0) {
+            bytes = src->numeric_count *
+                    sizeof(bgpkt_flowspec_numeric);
+            memcpy(pos, src->numeric, bytes);
+            components[i].numeric =
+                (const bgpkt_flowspec_numeric *)pos;
+            pos += bytes;
+        } else {
+            components[i].numeric = NULL;
+        }
+        if (src->bitmask_count > 0) {
+            bytes = src->bitmask_count *
+                    sizeof(bgpkt_flowspec_bitmask);
+            memcpy(pos, src->bitmask, bytes);
+            components[i].bitmask =
+                (const bgpkt_flowspec_bitmask *)pos;
+            pos += bytes;
+        } else {
+            components[i].bitmask = NULL;
+        }
+    }
+    if (*count == *cap) {
+        size_t next = *cap == 0 ? 4 : *cap * 2;
+        grown = (bgpkt_flowspec_rule *)bgpkt_realloc(
+            &msg->alloc, *list, next * sizeof(*grown));
+        if (grown == NULL) {
+            bgpkt_free(&msg->alloc, block);
+            return BGPKT_ERR_NOSPACE;
+        }
+        *list = grown;
+        *cap = next;
+    }
+    if (*count == *blocks_cap) {
+        size_t next = *blocks_cap == 0 ? 4 : *blocks_cap * 2;
+        grown_blocks = (uint8_t **)bgpkt_realloc(
+            &msg->alloc, *blocks, next * sizeof(*grown_blocks));
+        if (grown_blocks == NULL) {
+            bgpkt_free(&msg->alloc, block);
+            return BGPKT_ERR_NOSPACE;
+        }
+        *blocks = grown_blocks;
+        *blocks_cap = next;
+    }
+    (*list)[*count].components = components;
+    (*list)[*count].component_count = rule->component_count;
+    (*blocks)[*count] = block;
+    (*count)++;
+    if (reach) {
+        sync_mp_reach_view(msg);
+    } else {
+        sync_mp_unreach_view(msg);
+    }
+    return BGPKT_OK;
+}
+
+/* Free one FlowSpec rule list and every rule's owned block. */
+static void free_flowspec_list(const bgpkt_allocator *alloc,
+                               bgpkt_flowspec_rule *list, size_t count,
+                               uint8_t **blocks) {
+    size_t i;
+    for (i = 0; i < count; i++) {
+        bgpkt_free(alloc, blocks[i]);
+    }
+    bgpkt_free(alloc, blocks);
+    bgpkt_free(alloc, list);
+}
+
 void bgpkt_msg_count_mp_evpn_discarded(bgpkt_msg *msg, int reach) {
     if (reach) {
         msg->mp_reach_evpn_discarded++;
@@ -617,6 +745,9 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
                       msg->mp_reach_vpn4_count, msg->mp_reach_vpn6,
                       msg->mp_reach_vpn6_count);
         bgpkt_free(&msg->alloc, msg->mp_reach_evpn);
+        free_flowspec_list(&msg->alloc, msg->mp_reach_flowspec,
+                           msg->mp_reach_flowspec_count,
+                           msg->mp_reach_flowspec_blocks);
         bgpkt_free(&msg->alloc, msg->mp_reach_raw);
         msg->mp_reach_v4 = NULL;
         msg->mp_reach_v4_count = 0;
@@ -634,6 +765,11 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         msg->mp_reach_evpn_count = 0;
         msg->mp_reach_evpn_cap = 0;
         msg->mp_reach_evpn_discarded = 0;
+        msg->mp_reach_flowspec = NULL;
+        msg->mp_reach_flowspec_count = 0;
+        msg->mp_reach_flowspec_cap = 0;
+        msg->mp_reach_flowspec_blocks = NULL;
+        msg->mp_reach_flowspec_blocks_cap = 0;
         msg->mp_reach_raw = NULL;
         msg->mp_reach_raw_len = 0;
         msg->mp_reach_nh_len = 0;
@@ -646,6 +782,9 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
                       msg->mp_unreach_vpn4_count, msg->mp_unreach_vpn6,
                       msg->mp_unreach_vpn6_count);
         bgpkt_free(&msg->alloc, msg->mp_unreach_evpn);
+        free_flowspec_list(&msg->alloc, msg->mp_unreach_flowspec,
+                           msg->mp_unreach_flowspec_count,
+                           msg->mp_unreach_flowspec_blocks);
         bgpkt_free(&msg->alloc, msg->mp_unreach_raw);
         msg->mp_unreach_v4 = NULL;
         msg->mp_unreach_v4_count = 0;
@@ -663,6 +802,11 @@ void bgpkt_msg_clear_mp(bgpkt_msg *msg, int reach) {
         msg->mp_unreach_evpn_count = 0;
         msg->mp_unreach_evpn_cap = 0;
         msg->mp_unreach_evpn_discarded = 0;
+        msg->mp_unreach_flowspec = NULL;
+        msg->mp_unreach_flowspec_count = 0;
+        msg->mp_unreach_flowspec_cap = 0;
+        msg->mp_unreach_flowspec_blocks = NULL;
+        msg->mp_unreach_flowspec_blocks_cap = 0;
         msg->mp_unreach_raw = NULL;
         msg->mp_unreach_raw_len = 0;
         msg->has_mp_unreach = 0;
@@ -683,6 +827,7 @@ int bgpkt_msg_mp_has_nlri(const bgpkt_msg *msg, int reach) {
                msg->mp_reach_vpn6_count > 0 ||
                msg->mp_reach_evpn_count > 0 ||
                msg->mp_reach_evpn_discarded > 0 ||
+               msg->mp_reach_flowspec_count > 0 ||
                msg->mp_reach_raw_len > 0;
     }
     return msg->mp_unreach_v4_count > 0 ||
@@ -691,6 +836,7 @@ int bgpkt_msg_mp_has_nlri(const bgpkt_msg *msg, int reach) {
            msg->mp_unreach_vpn6_count > 0 ||
            msg->mp_unreach_evpn_count > 0 ||
            msg->mp_unreach_evpn_discarded > 0 ||
+           msg->mp_unreach_flowspec_count > 0 ||
            msg->mp_unreach_raw_len > 0;
 }
 
