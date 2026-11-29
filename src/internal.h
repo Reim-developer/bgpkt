@@ -198,6 +198,12 @@ enum bgpkt_mp_family {
     BGPKT_MP_RAW       /* anything else */
 };
 enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi);
+
+/* Setter helpers shared by the MP builders in mp.c and
+ * mp_families.c (previously duplicated statics in both files). */
+int bgpkt_mp_is_update(const bgpkt_msg *msg);
+int bgpkt_mp_has_attr(const bgpkt_msg *msg, uint8_t type);
+int bgpkt_mp_next_hop_is_zero(const uint8_t *nh, size_t len);
 bgpkt_msg *bgpkt_msg_new(const bgpkt_allocator *alloc,
                          enum bgpkt_msg_kind kind);
 bgpkt_error bgpkt_msg_add_param(bgpkt_msg *msg, uint8_t type,

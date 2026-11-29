@@ -288,6 +288,30 @@ enum bgpkt_mp_family bgpkt_mp_classify(uint16_t afi, uint8_t safi) {
     return BGPKT_MP_RAW;
 }
 
+int bgpkt_mp_is_update(const bgpkt_msg *msg) {
+    return msg != NULL && msg->kind == BGPKT_MSG_UPDATE;
+}
+
+int bgpkt_mp_has_attr(const bgpkt_msg *msg, uint8_t type) {
+    size_t i;
+    for (i = 0; i < msg->attr_count; i++) {
+        if (msg->attrs[i].type == type) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int bgpkt_mp_next_hop_is_zero(const uint8_t *nh, size_t len) {
+    size_t i;
+    for (i = 0; i < len; i++) {
+        if (nh[i] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* The next-hop storage base: the heap buffer for a long raw
  * next hop, the inline buffer otherwise. */
 static uint8_t *mp_reach_nh_base(bgpkt_msg *msg) {

@@ -27,34 +27,10 @@ const bgpkt_mp_unreach *bgpkt_update_mp_unreach(const bgpkt_msg *msg) {
     return &msg->mp_unreach_view;
 }
 
-static int mp_is_update(const bgpkt_msg *msg) {
-    return msg != NULL && msg->kind == BGPKT_MSG_UPDATE;
-}
-
-static int mp_has_attr(const bgpkt_msg *msg, uint8_t type) {
-    size_t i;
-    for (i = 0; i < msg->attr_count; i++) {
-        if (msg->attrs[i].type == type) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int mp_next_hop_is_zero(const uint8_t *nh, size_t len) {
-    size_t i;
-    for (i = 0; i < len; i++) {
-        if (nh[i] != 0) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 /* Store one MP attribute: fill the typed view first, then the raw
  * attribute bytes. On failure the view is cleared, so a failed
  * setter leaves the message unchanged. */
-static bgpkt_error mp_store(bgpkt_msg *msg, int reach, uint8_t type,
+static int mp_store(bgpkt_msg *msg, int reach, uint8_t type,
                             const uint8_t *value, size_t total,
                             uint16_t afi, uint8_t safi,
                             const uint8_t *nh, size_t nh_len,
@@ -125,16 +101,16 @@ bgpkt_error bgpkt_update_set_mp_reach(bgpkt_msg *msg,
     uint8_t *value;
     size_t pos;
     bgpkt_error rc;
-    if (!mp_is_update(msg) || next_hop == NULL) {
+    if (!bgpkt_mp_is_update(msg) || next_hop == NULL) {
         return BGPKT_ERR_INVALID;
     }
     if (prefixes == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (mp_has_attr(msg, 14)) {
+    if (bgpkt_mp_has_attr(msg, 14)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
-    if (mp_next_hop_is_zero(next_hop, 4)) {
+    if (bgpkt_mp_next_hop_is_zero(next_hop, 4)) {
         return BGPKT_ERR_BAD_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
@@ -177,16 +153,16 @@ bgpkt_error bgpkt_update_set_mp_reach6(
     uint8_t nh[32];
     size_t pos;
     bgpkt_error rc;
-    if (!mp_is_update(msg) || next_hop == NULL) {
+    if (!bgpkt_mp_is_update(msg) || next_hop == NULL) {
         return BGPKT_ERR_INVALID;
     }
     if (prefixes == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (mp_has_attr(msg, 14)) {
+    if (bgpkt_mp_has_attr(msg, 14)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
-    if (mp_next_hop_is_zero(next_hop, 16)) {
+    if (bgpkt_mp_next_hop_is_zero(next_hop, 16)) {
         return BGPKT_ERR_BAD_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
@@ -232,7 +208,7 @@ bgpkt_error bgpkt_update_set_mp_reach_raw(bgpkt_msg *msg, uint16_t afi,
     size_t total;
     uint8_t *value;
     bgpkt_error rc;
-    if (!mp_is_update(msg)) {
+    if (!bgpkt_mp_is_update(msg)) {
         return BGPKT_ERR_INVALID;
     }
     if (next_hop == NULL && next_hop_len != 0) {
@@ -256,7 +232,7 @@ bgpkt_error bgpkt_update_set_mp_reach_raw(bgpkt_msg *msg, uint16_t afi,
     if (afi == 1 && safi == 133) {
         return BGPKT_ERR_INVALID;
     }
-    if (mp_has_attr(msg, 14)) {
+    if (bgpkt_mp_has_attr(msg, 14)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
     total = 4 + next_hop_len + 1 + nlri_len;
@@ -288,13 +264,13 @@ bgpkt_error bgpkt_update_set_mp_unreach(bgpkt_msg *msg,
     uint8_t *value;
     size_t pos;
     bgpkt_error rc;
-    if (!mp_is_update(msg)) {
+    if (!bgpkt_mp_is_update(msg)) {
         return BGPKT_ERR_INVALID;
     }
     if (prefixes == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (mp_has_attr(msg, 15)) {
+    if (bgpkt_mp_has_attr(msg, 15)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
@@ -331,13 +307,13 @@ bgpkt_error bgpkt_update_set_mp_unreach6(bgpkt_msg *msg,
     uint8_t *value;
     size_t pos;
     bgpkt_error rc;
-    if (!mp_is_update(msg)) {
+    if (!bgpkt_mp_is_update(msg)) {
         return BGPKT_ERR_INVALID;
     }
     if (prefixes == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (mp_has_attr(msg, 15)) {
+    if (bgpkt_mp_has_attr(msg, 15)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
@@ -373,7 +349,7 @@ bgpkt_error bgpkt_update_set_mp_unreach_raw(bgpkt_msg *msg, uint16_t afi,
     size_t total;
     uint8_t *value;
     bgpkt_error rc;
-    if (!mp_is_update(msg)) {
+    if (!bgpkt_mp_is_update(msg)) {
         return BGPKT_ERR_INVALID;
     }
     if (nlri == NULL && nlri_len != 0) {
@@ -388,7 +364,7 @@ bgpkt_error bgpkt_update_set_mp_unreach_raw(bgpkt_msg *msg, uint16_t afi,
     if (afi == 1 && safi == 133) {
         return BGPKT_ERR_INVALID;
     }
-    if (mp_has_attr(msg, 15)) {
+    if (bgpkt_mp_has_attr(msg, 15)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
     total = 3 + nlri_len;

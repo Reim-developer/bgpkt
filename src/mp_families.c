@@ -12,32 +12,6 @@
 
 #include "internal.h"
 
-/* File-local copies of the mp.c setter helpers (mp.c keeps its own
- * statics; the two files do not share them). */
-static int mpf_is_update(const bgpkt_msg *msg) {
-    return msg != NULL && msg->kind == BGPKT_MSG_UPDATE;
-}
-
-static int mpf_has_attr(const bgpkt_msg *msg, uint8_t type) {
-    size_t i;
-    for (i = 0; i < msg->attr_count; i++) {
-        if (msg->attrs[i].type == type) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int mpf_next_hop_is_zero(const uint8_t *nh, size_t len) {
-    size_t i;
-    for (i = 0; i < len; i++) {
-        if (nh[i] != 0) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 /* Which typed entry list a builder hands to mpf_store. */
 enum mpf_entries {
     MPF_ENTRIES_VPN4,
@@ -243,16 +217,16 @@ bgpkt_error bgpkt_update_set_mp_reach_vpn4(bgpkt_msg *msg,
     uint8_t nh[12];
     size_t pos;
     bgpkt_error rc;
-    if (!mpf_is_update(msg) || next_hop == NULL) {
+    if (!bgpkt_mp_is_update(msg) || next_hop == NULL) {
         return BGPKT_ERR_INVALID;
     }
     if (entries == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (mpf_has_attr(msg, 14)) {
+    if (bgpkt_mp_has_attr(msg, 14)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
-    if (mpf_next_hop_is_zero(next_hop, 4)) {
+    if (bgpkt_mp_next_hop_is_zero(next_hop, 4)) {
         return BGPKT_ERR_BAD_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
@@ -298,16 +272,16 @@ bgpkt_error bgpkt_update_set_mp_reach_vpn6(
     uint8_t nh[48];
     size_t pos;
     bgpkt_error rc;
-    if (!mpf_is_update(msg) || next_hop == NULL) {
+    if (!bgpkt_mp_is_update(msg) || next_hop == NULL) {
         return BGPKT_ERR_INVALID;
     }
     if (entries == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (mpf_has_attr(msg, 14)) {
+    if (bgpkt_mp_has_attr(msg, 14)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
-    if (mpf_next_hop_is_zero(next_hop, 16)) {
+    if (bgpkt_mp_next_hop_is_zero(next_hop, 16)) {
         return BGPKT_ERR_BAD_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
@@ -354,13 +328,13 @@ bgpkt_error bgpkt_update_set_mp_unreach_vpn4(bgpkt_msg *msg,
     uint8_t *value;
     size_t pos;
     bgpkt_error rc;
-    if (!mpf_is_update(msg)) {
+    if (!bgpkt_mp_is_update(msg)) {
         return BGPKT_ERR_INVALID;
     }
     if (entries == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (mpf_has_attr(msg, 15)) {
+    if (bgpkt_mp_has_attr(msg, 15)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
@@ -398,13 +372,13 @@ bgpkt_error bgpkt_update_set_mp_unreach_vpn6(bgpkt_msg *msg,
     uint8_t *value;
     size_t pos;
     bgpkt_error rc;
-    if (!mpf_is_update(msg)) {
+    if (!bgpkt_mp_is_update(msg)) {
         return BGPKT_ERR_INVALID;
     }
     if (entries == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (mpf_has_attr(msg, 15)) {
+    if (bgpkt_mp_has_attr(msg, 15)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
@@ -690,7 +664,7 @@ bgpkt_error bgpkt_update_set_mp_reach_evpn(bgpkt_msg *msg,
     uint8_t *value;
     size_t pos;
     bgpkt_error rc;
-    if (!mpf_is_update(msg) || next_hop == NULL) {
+    if (!bgpkt_mp_is_update(msg) || next_hop == NULL) {
         return BGPKT_ERR_INVALID;
     }
     if (next_hop_len != 4 && next_hop_len != 16) {
@@ -699,10 +673,10 @@ bgpkt_error bgpkt_update_set_mp_reach_evpn(bgpkt_msg *msg,
     if (routes == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (mpf_has_attr(msg, 14)) {
+    if (bgpkt_mp_has_attr(msg, 14)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
-    if (mpf_next_hop_is_zero(next_hop, next_hop_len)) {
+    if (bgpkt_mp_next_hop_is_zero(next_hop, next_hop_len)) {
         return BGPKT_ERR_BAD_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
@@ -742,13 +716,13 @@ bgpkt_error bgpkt_update_set_mp_unreach_evpn(bgpkt_msg *msg,
     uint8_t *value;
     size_t pos;
     bgpkt_error rc;
-    if (!mpf_is_update(msg)) {
+    if (!bgpkt_mp_is_update(msg)) {
         return BGPKT_ERR_INVALID;
     }
     if (routes == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (mpf_has_attr(msg, 15)) {
+    if (bgpkt_mp_has_attr(msg, 15)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
@@ -1017,13 +991,13 @@ bgpkt_error bgpkt_update_set_mp_reach_flowspec(
     uint8_t *value;
     size_t pos;
     bgpkt_error rc;
-    if (!mpf_is_update(msg)) {
+    if (!bgpkt_mp_is_update(msg)) {
         return BGPKT_ERR_INVALID;
     }
     if (rules == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (mpf_has_attr(msg, 14)) {
+    if (bgpkt_mp_has_attr(msg, 14)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
@@ -1062,13 +1036,13 @@ bgpkt_error bgpkt_update_set_mp_unreach_flowspec(
     uint8_t *value;
     size_t pos;
     bgpkt_error rc;
-    if (!mpf_is_update(msg)) {
+    if (!bgpkt_mp_is_update(msg)) {
         return BGPKT_ERR_INVALID;
     }
     if (rules == NULL && count != 0) {
         return BGPKT_ERR_INVALID;
     }
-    if (mpf_has_attr(msg, 15)) {
+    if (bgpkt_mp_has_attr(msg, 15)) {
         return BGPKT_ERR_DUPLICATE_ATTRIBUTE;
     }
     for (i = 0; i < count; i++) {
