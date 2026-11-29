@@ -87,6 +87,194 @@ typedef struct bgpkt_prefix6 {
     uint8_t len;
 } bgpkt_prefix6;
 
+/* One MPLS label-stack entry (RFC 8277 section 2.1): a 20-bit label,
+ * a 3-bit traffic class, and the bottom-of-stack bit. The wire packs
+ * them as label[20] | traffic_class[3] | bottom_of_stack[1] in one
+ * 3-byte big-endian value. In a label stack the bottom-of-stack bit
+ * is set exactly on the last entry; in an EVPN single label it is
+ * carried verbatim. */
+typedef struct bgpkt_mpls_label {
+    uint32_t label;        /* 0..0xFFFFF */
+    uint8_t traffic_class; /* 0..7 */
+    int bottom_of_stack;   /* nonzero when the S bit is set */
+} bgpkt_mpls_label;
+
+/* A Route Distinguisher (RFC 4364 section 4.2): a 2-byte type plus a
+ * 6-byte value. Type 0 carries AS(2) + assigned number(4), type 1
+ * carries IPv4 address(4) + assigned number(2), type 2 carries
+ * AS(4) + assigned number(2); other type values are carried
+ * verbatim, never interpreted. */
+typedef struct bgpkt_rd {
+    uint16_t type;
+    uint8_t value[6];
+} bgpkt_rd;
+
+/* One VPNv4 NLRI (AFI 1, SAFI 128, RFC 4364): an MPLS label stack
+ * (BOS-terminated; empty for a withdraw, where the wire carries the
+ * 0x800000 compatibility field instead), a Route Distinguisher, and
+ * an IPv4 prefix. labels is borrowed from the message; it is NULL
+ * when label_count is 0. */
+typedef struct bgpkt_vpn4_nlri {
+    const bgpkt_mpls_label *labels;
+    size_t label_count;
+    bgpkt_rd rd;
+    bgpkt_prefix prefix;
+} bgpkt_vpn4_nlri;
+
+/* One VPNv6 NLRI (AFI 2, SAFI 128, RFC 4364). Same shape as
+ * bgpkt_vpn4_nlri with an IPv6 prefix. */
+typedef struct bgpkt_vpn6_nlri {
+    const bgpkt_mpls_label *labels;
+    size_t label_count;
+    bgpkt_rd rd;
+    bgpkt_prefix6 prefix;
+} bgpkt_vpn6_nlri;
+
+/* One EVPN Ethernet Auto-Discovery route, type 1 (RFC 7432
+ * section 7.1). ethernet_tag == 0xFFFFFFFF is the per-ES route
+ * (MAX_ET); any other tag is per-EVI. esi is never all-zero. */
+typedef struct bgpkt_evpn_ead {
+    bgpkt_rd rd;
+    uint8_t esi[10];
+    uint32_t ethernet_tag;
+    bgpkt_mpls_label label;
+} bgpkt_evpn_ead;
+
+/* One EVPN MAC/IP Advertisement route, type 2 (RFC 7432 section
+ * 7.2). esi may be all-zero (single-homed). ip_len is 0 (no IP
+ * carried), 4 (IPv4, first 4 bytes of ip) or 16 (IPv6). label2 is
+ * present only when label2_present is nonzero. */
+typedef struct bgpkt_evpn_mac_ip {
+    bgpkt_rd rd;
+    uint8_t esi[10];
+    uint32_t ethernet_tag;
+    uint8_t mac[6];
+    uint8_t ip[16];
+    uint8_t ip_len;
+    bgpkt_mpls_label label1;
+    int label2_present;
+    bgpkt_mpls_label label2;
+} bgpkt_evpn_mac_ip;
+
+/* One EVPN Inclusive Multicast Ethernet Tag route, type 3 (RFC 7432
+ * section 7.3). originator_ip_len is 4 (IPv4) or 16 (IPv6). */
+typedef struct bgpkt_evpn_imet {
+    bgpkt_rd rd;
+    uint32_t ethernet_tag;
+    uint8_t originator_ip[16];
+    uint8_t originator_ip_len;
+} bgpkt_evpn_imet;
+
+/* One EVPN Ethernet Segment route, type 4 (RFC 7432 section 7.4).
+ * esi is never all-zero. originator_ip_len is 4 or 16. */
+typedef struct bgpkt_evpn_es {
+    bgpkt_rd rd;
+    uint8_t esi[10];
+    uint8_t originator_ip[16];
+    uint8_t originator_ip_len;
+} bgpkt_evpn_es;
+
+/* One EVPN IP Prefix route, type 5 (RFC 9136). prefix_is_v6 selects
+ * the family: prefix_len is 0..32 with prefix_addr holding 4 bytes,
+ * or 0..128 with 16 bytes. gateway_len is 4 or 16, always the same
+ * family as the prefix. */
+typedef struct bgpkt_evpn_ip_prefix {
+    bgpkt_rd rd;
+    uint8_t esi[10];
+    uint32_t ethernet_tag;
+    uint8_t prefix_addr[16];
+    uint8_t prefix_len;
+    int prefix_is_v6;
+    uint8_t gateway[16];
+    uint8_t gateway_len;
+    bgpkt_mpls_label label;
+} bgpkt_evpn_ip_prefix;
+
+/* One EVPN Selective Multicast Ethernet Tag route, type 6 (RFC
+ * 9251). source_ip_len and group_ip_len are 0 (wildcard, no address
+ * carried), 4 or 16; a wildcard group with a non-wildcard source is
+ * invalid. originator_ip_len is 4 or 16. flags is carried verbatim,
+ * including reserved bits; announcement flag profiles (RFC 9251
+ * section 9.7) are not validated. */
+typedef struct bgpkt_evpn_smet {
+    bgpkt_rd rd;
+    uint32_t ethernet_tag;
+    uint8_t source_ip[16];
+    uint8_t source_ip_len;
+    uint8_t group_ip[16];
+    uint8_t group_ip_len;
+    uint8_t originator_ip[16];
+    uint8_t originator_ip_len;
+    uint8_t flags;
+} bgpkt_evpn_smet;
+
+/* One EVPN NLRI entry (AFI 25, SAFI 70): a route-type tag plus the
+ * per-type payload. type is 1..6. */
+typedef struct bgpkt_evpn_route {
+    uint8_t type;
+    union {
+        bgpkt_evpn_ead ead;             /* type 1 */
+        bgpkt_evpn_mac_ip mac_ip;       /* type 2 */
+        bgpkt_evpn_imet imet;           /* type 3 */
+        bgpkt_evpn_es es;               /* type 4 */
+        bgpkt_evpn_ip_prefix ip_prefix; /* type 5 */
+        bgpkt_evpn_smet smet;           /* type 6 */
+    } u;
+} bgpkt_evpn_route;
+
+/* One numeric FlowSpec match term (RFC 8955 section 3.1): a list of
+ * terms is ANDed/ORed by the and_bit of each term after the first
+ * (and_bit set joins with AND, clear joins with OR); the first
+ * term's and_bit is carried verbatim. lt/gt/eq select the comparison
+ * (==, <, >, <=, >=, <>; all three set matches every value, no bits
+ * set is a degenerate term, carried verbatim). value is the match
+ * value. */
+typedef struct bgpkt_flowspec_numeric {
+    int and_bit;
+    int lt;
+    int gt;
+    int eq;
+    uint64_t value;
+} bgpkt_flowspec_numeric;
+
+/* One bitmask FlowSpec match term (RFC 8955 section 3.2): not_bit
+ * inverts the match, match_bit set requires every set bit in value
+ * to be present, clear requires any. value is 1 or 2 bytes. */
+typedef struct bgpkt_flowspec_bitmask {
+    int and_bit;
+    int not_bit;
+    int match_bit;
+    uint16_t value;
+} bgpkt_flowspec_bitmask;
+
+/* One FlowSpec component (RFC 8955 section 4, RFC 8956 for IPv6
+ * prefixes). type is 1..13. Exactly one payload is populated:
+ *  - types 1, 2 (destination/source prefix): prefix_addr holds 4
+ *    bytes (IPv4) or 16 bytes (IPv6, prefix_is_v6 nonzero);
+ *    prefix_offset is the IPv6 offset byte, 0 for IPv4.
+ *  - types 3-8, 10, 11, 13 (numeric): numeric/numeric_count.
+ *  - types 9, 12 (bitmask): bitmask/bitmask_count.
+ * The borrowed term arrays belong to the message. */
+typedef struct bgpkt_flowspec_component {
+    uint8_t type;
+    uint8_t prefix_addr[16];
+    uint8_t prefix_len;
+    uint8_t prefix_offset;
+    int prefix_is_v6;
+    const bgpkt_flowspec_numeric *numeric;
+    size_t numeric_count;
+    const bgpkt_flowspec_bitmask *bitmask;
+    size_t bitmask_count;
+} bgpkt_flowspec_component;
+
+/* One FlowSpec rule (RFC 8955 section 4): an ordered list of
+ * components, strictly ascending by type code, at most one per type,
+ * never empty. components is borrowed from the message. */
+typedef struct bgpkt_flowspec_rule {
+    const bgpkt_flowspec_component *components;
+    size_t component_count;
+} bgpkt_flowspec_rule;
+
 /* AS_PATH segment types (RFC 4271 5.1.2). */
 #define BGPKT_AS_SET 1
 #define BGPKT_AS_SEQUENCE 2
@@ -136,13 +324,25 @@ typedef struct bgpkt_attr {
 
 /* MP_REACH_NLRI (type 14) typed view (RFC 4760 section 3).
  * next_hop points to next_hop_len bytes owned by the message (4, 16
- * or 32 bytes); when the next hop is 32 bytes the second 16 bytes
- * are the IPv6 link-local next hop (RFC 4760 section 3, RFC 2545
- * section 3) and link_local_next_hop points at them, else it is
- * NULL. Exactly one of the NLRI views is populated: v4/v4_count
- * when afi is 1 and safi is 1, v6/v6_count when afi is 2 and safi
- * is 1, raw/raw_len for any other AFI/SAFI (carried as validated
- * bytes, never dropped). */
+ * or 32 bytes for unicast; for VPN the next hop is the RD-stripped
+ * address, 4 or 16 bytes, see below); when the next hop is 32 bytes
+ * the second 16 bytes are the IPv6 link-local next hop (RFC 4760
+ * section 3, RFC 2545 section 3) and link_local_next_hop points at
+ * them, else it is NULL. Exactly one of the NLRI views is populated:
+ * v4/v4_count when afi is 1 and safi is 1, v6/v6_count when afi is 2
+ * and safi is 1, vpn4/vpn4_count when afi is 1 and safi is 128
+ * (RFC 4364), vpn6/vpn6_count when afi is 2 and safi is 128,
+ * evpn/evpn_count when afi is 25 and safi is 70 (RFC 7432),
+ * flowspec/flowspec_count when afi is 1 or 2 and safi is 133
+ * (RFC 8955), raw/raw_len for any other AFI/SAFI (carried as
+ * validated bytes, never dropped). For VPN the stored next hop is
+ * 12, 24 or 48 bytes (RD + address, RD + address + RD + link-local);
+ * next_hop points past the RD at the address (4 or 16 bytes) and
+ * link_local_next_hop points at the link-local address when the
+ * stored form is 48 bytes. evpn_discarded counts EVPN routes
+ * discarded as unrecognized types (RFC 7606 section 5.4, RFC 9136
+ * section 3); their bytes are still carried in the message and
+ * re-encoded verbatim. */
 typedef struct bgpkt_mp_reach {
     uint16_t afi;
     uint8_t safi;
@@ -153,6 +353,15 @@ typedef struct bgpkt_mp_reach {
     size_t v4_count;
     const bgpkt_prefix6 *v6;
     size_t v6_count;
+    const bgpkt_vpn4_nlri *vpn4;
+    size_t vpn4_count;
+    const bgpkt_vpn6_nlri *vpn6;
+    size_t vpn6_count;
+    const bgpkt_evpn_route *evpn;
+    size_t evpn_count;
+    size_t evpn_discarded;
+    const bgpkt_flowspec_rule *flowspec;
+    size_t flowspec_count;
     const uint8_t *raw;
     size_t raw_len;
 } bgpkt_mp_reach;
@@ -166,6 +375,15 @@ typedef struct bgpkt_mp_unreach {
     size_t v4_count;
     const bgpkt_prefix6 *v6;
     size_t v6_count;
+    const bgpkt_vpn4_nlri *vpn4;
+    size_t vpn4_count;
+    const bgpkt_vpn6_nlri *vpn6;
+    size_t vpn6_count;
+    const bgpkt_evpn_route *evpn;
+    size_t evpn_count;
+    size_t evpn_discarded;
+    const bgpkt_flowspec_rule *flowspec;
+    size_t flowspec_count;
     const uint8_t *raw;
     size_t raw_len;
 } bgpkt_mp_unreach;

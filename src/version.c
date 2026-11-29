@@ -2,5 +2,5 @@
 #include "bgpkt/version.h"
 
 const char *bgpkt_version_string(void) {
-    return "0.2.0";
+    return "0.3.0";
 }

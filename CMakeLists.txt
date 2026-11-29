@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(bgpkt VERSION 0.2.0 LANGUAGES C CXX)
+project(bgpkt VERSION 0.3.0 LANGUAGES C CXX)
 
 add_library(bgpkt src/alloc.c src/error.c src/version.c src/msg.c
     src/decode.c src/open.c src/update.c src/encode.c src/route_refresh.c

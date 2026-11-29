@@ -1,4 +1,4 @@
-# bgpkt API reference (v0.2.0)
+# bgpkt API reference (v0.3.0)
 
 Umbrella header: `bgpkt.h`. All public functions use the `bgpkt_`
 prefix. The library is C99, dependency-free, and builds with
@@ -426,6 +426,6 @@ end of the message.
 
 ## Version
 
-`BGPKT_VERSION_MAJOR 0`, `BGPKT_VERSION_MINOR 2`,
+`BGPKT_VERSION_MAJOR 0`, `BGPKT_VERSION_MINOR 3`,
 `BGPKT_VERSION_PATCH 0`. `bgpkt_version_string()` returns
-`"0.2.0"`.
+`"0.3.0"`.
