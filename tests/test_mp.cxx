@@ -193,7 +193,7 @@ TEST(Mp, ReachV4Decodes) {
     ASSERT_NE(reach->v4, nullptr);
     EXPECT_EQ(reach->v4_count, 1u);
     EXPECT_EQ(reach->v4[0].len, 24);
-    EXPECT_EQ(reach->v4[0].addr[0], 0xC6);
+    EXPECT_EQ(reach->v4[0].addr[0], 0xCB);
     EXPECT_EQ(reach->v4[0].addr[1], 0x00);
     EXPECT_EQ(reach->v4[0].addr[2], 0x71);
     EXPECT_EQ(reach->raw, nullptr);
@@ -545,7 +545,7 @@ TEST(Mp, SetReachV4) {
     bgpkt_msg *msg = NewUpdateWithOriginAsPath();
     ASSERT_NE(msg, nullptr);
     uint8_t nh[4] = {0xC6, 0x33, 0x64, 0x01};
-    bgpkt_prefix p = Prefix4(24, 0xC6, 0x00, 0x71);
+    bgpkt_prefix p = Prefix4(24, 0xCB, 0x00, 0x71);
     ASSERT_EQ(bgpkt_update_set_mp_reach(msg, nh, &p, 1), BGPKT_OK);
     const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
     ASSERT_NE(reach, nullptr);
@@ -690,7 +690,7 @@ TEST(Mp, SetDuplicate) {
     bgpkt_msg *msg = NewUpdateWithOriginAsPath();
     ASSERT_NE(msg, nullptr);
     uint8_t nh[4] = {0xC6, 0x33, 0x64, 0x01};
-    bgpkt_prefix p = Prefix4(24, 0xC6, 0x00, 0x71);
+    bgpkt_prefix p = Prefix4(24, 0xCB, 0x00, 0x71);
     ASSERT_EQ(bgpkt_update_set_mp_reach(msg, nh, &p, 1), BGPKT_OK);
     EXPECT_EQ(bgpkt_update_set_mp_reach(msg, nh, &p, 1),
               BGPKT_ERR_DUPLICATE_ATTRIBUTE);

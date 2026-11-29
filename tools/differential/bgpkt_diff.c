@@ -30,10 +30,107 @@ static void dump_caps(FILE *out, const bgpkt_msg *msg) {
         if (i > 0) {
             fprintf(out, ",");
         }
-        fprintf(out, "%u:", cap->code);
-        print_hex(out, cap->value, cap->len);
+        if (cap->code == 1 && cap->len == 4) {
+            /* Multiprotocol Extensions: the reserved byte is
+             * normalized to 00, matching the oracle (RFC 4760
+             * section 8: ignored on receipt). */
+            fprintf(out, "1:%02x%02x00%02x", cap->value[0],
+                    cap->value[1], cap->value[3]);
+        } else {
+            fprintf(out, "%u:", cap->code);
+            print_hex(out, cap->value, cap->len);
+        }
     }
     fprintf(out, "]");
+}
+
+/* Print one IPv6 prefix as 32 lowercase hex digits + /len. */
+static void dump_prefix6(FILE *out, const bgpkt_prefix6 *p) {
+    size_t i;
+    for (i = 0; i < 16; i++) {
+        fprintf(out, "%02x", p->addr[i]);
+    }
+    fprintf(out, "/%u", p->len);
+}
+
+static void dump_mp_reach(FILE *out, const bgpkt_msg *msg) {
+    const bgpkt_mp_reach *reach = bgpkt_update_mp_reach(msg);
+    size_t i;
+    if (reach == NULL) {
+        fprintf(out, "14:mp_reach=absent");
+        return;
+    }
+    fprintf(out, "14:mp_reach=afi=%u safi=%u nh=", reach->afi,
+            reach->safi);
+    if (reach->next_hop_len == 4) {
+        fprintf(out, "%u.%u.%u.%u", reach->next_hop[0],
+                reach->next_hop[1], reach->next_hop[2],
+                reach->next_hop[3]);
+    } else if (reach->next_hop_len == 32) {
+        print_hex(out, reach->next_hop, 16);
+    } else {
+        print_hex(out, reach->next_hop, reach->next_hop_len);
+    }
+    fprintf(out, " ll=");
+    if (reach->link_local_next_hop != NULL) {
+        print_hex(out, reach->link_local_next_hop, 16);
+    } else {
+        fprintf(out, "-");
+    }
+    fprintf(out, " v4=[");
+    for (i = 0; i < reach->v4_count; i++) {
+        const bgpkt_prefix *p = &reach->v4[i];
+        if (i > 0) {
+            fprintf(out, ",");
+        }
+        fprintf(out, "%u.%u.%u.%u/%u", p->addr[0], p->addr[1],
+                p->addr[2], p->addr[3], p->len);
+    }
+    fprintf(out, "] v6=[");
+    for (i = 0; i < reach->v6_count; i++) {
+        if (i > 0) {
+            fprintf(out, ",");
+        }
+        dump_prefix6(out, &reach->v6[i]);
+    }
+    fprintf(out, "] raw=");
+    if (reach->raw_len > 0) {
+        print_hex(out, reach->raw, reach->raw_len);
+    } else {
+        fprintf(out, "-");
+    }
+}
+
+static void dump_mp_unreach(FILE *out, const bgpkt_msg *msg) {
+    const bgpkt_mp_unreach *unreach = bgpkt_update_mp_unreach(msg);
+    size_t i;
+    if (unreach == NULL) {
+        fprintf(out, "15:mp_unreach=absent");
+        return;
+    }
+    fprintf(out, "15:mp_unreach=afi=%u safi=%u v4=[", unreach->afi,
+            unreach->safi);
+    for (i = 0; i < unreach->v4_count; i++) {
+        const bgpkt_prefix *p = &unreach->v4[i];
+        if (i > 0) {
+            fprintf(out, ",");
+        }
+        fprintf(out, "%u.%u.%u.%u/%u", p->addr[0], p->addr[1],
+                p->addr[2], p->addr[3], p->len);
+    }
+    fprintf(out, "] v6=[");
+    for (i = 0; i < unreach->v6_count; i++) {
+        if (i > 0) {
+            fprintf(out, ",");
+        }
+        dump_prefix6(out, &unreach->v6[i]);
+    }
+    fprintf(out, "] raw=");
+    if (unreach->raw_len > 0) {
+        print_hex(out, unreach->raw, unreach->raw_len);
+    } else {
+        fprintf(out, "-");
+    }
 }
 
 static void dump_update(FILE *out, const bgpkt_msg *msg) {
@@ -122,6 +219,12 @@ static void dump_update(FILE *out, const bgpkt_msg *msg) {
                     addr[2], addr[3]);
             break;
         }
+        case 14:
+            dump_mp_reach(out, msg);
+            break;
+        case 15:
+            dump_mp_unreach(out, msg);
+            break;
         default:
             fprintf(out, "%u:raw:%02x:", attr->type, attr->flags);
             print_hex(out, attr->value, attr->value_len);
@@ -240,6 +343,12 @@ int main(int argc, char **argv) {
         case BGPKT_MSG_UPDATE:
             dump_update(stdout, msg);
             printf("\n");
+            break;
+        case BGPKT_MSG_ROUTE_REFRESH:
+            printf("ROUTEREFRESH afi=%u subtype=%u safi=%u orf=0\n",
+                   bgpkt_route_refresh_afi(msg),
+                   bgpkt_route_refresh_subtype(msg),
+                   bgpkt_route_refresh_safi(msg));
             break;
         default:
             printf("ERR\n");

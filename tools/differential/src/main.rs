@@ -3,9 +3,13 @@
 //
 // Input: a file of lines "<name> <as4:0|1> <hex>" (hex may be empty).
 // Output: "<name> <dump>" where dump is KEEPALIVE, an OPEN / UPDATE /
-// NOTIFICATION dump, or ERR when the oracle rejects the vector.
-// ROUTE-REFRESH vectors are not fed here: the oracle accepts them
-// and bgpkt v0.1.0 deliberately returns UNSUPPORTED for them.
+// NOTIFICATION / ROUTE-REFRESH dump, or ERR when the oracle rejects
+// the vector.
+// MP_REACH_NLRI / MP_UNREACH_NLRI print typed for IPv4/IPv6 unicast
+// (next hop as dotted-decimal when 4 bytes, else 32 lowercase hex
+// digits; IPv6 prefixes the same way). Any other AFI/SAFI is parsed
+// typed by the oracle (EVPN, VPN, FlowSpec, BGP-LS) or rejected, so
+// those vectors live in vectors_lenient.txt, not vectors.txt.
 use bytes::Bytes;
 use rustbgpd_wire::{Capability, Message, PathAttribute, decode_message};
 use std::env;
@@ -13,6 +17,42 @@ use std::fs;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex16(addr: &[u8; 16]) -> String {
+    hex(addr)
+}
+
+fn fmt_ip(ip: &std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(a) => a.to_string(),
+        std::net::IpAddr::V6(a) => hex16(&a.octets()),
+    }
+}
+
+fn fmt_link_local(ll: &Option<std::net::Ipv6Addr>) -> String {
+    match ll {
+        None => "-".to_string(),
+        Some(a) => hex16(&a.octets()),
+    }
+}
+
+fn dump_mp_prefixes(
+    entries: &[rustbgpd_wire::NlriEntry],
+) -> (String, String) {
+    let mut v4: Vec<String> = Vec::new();
+    let mut v6: Vec<String> = Vec::new();
+    for e in entries {
+        match &e.prefix {
+            rustbgpd_wire::Prefix::V4(p) => {
+                v4.push(format!("{}/{}", p.addr, p.len));
+            }
+            rustbgpd_wire::Prefix::V6(p) => {
+                v6.push(format!("{}/{}", hex16(&p.addr.octets()), p.len));
+            }
+        }
+    }
+    (format!("[{}]", v4.join(",")), format!("[{}]", v6.join(",")))
 }
 
 fn dump_caps(caps: &[Capability]) -> String {
@@ -99,6 +139,25 @@ fn dump_attrs(attrs: &[PathAttribute]) -> String {
             PathAttribute::Aggregator(a) => {
                 parts.push(format!("7:agg={}@{}", a.asn, a.router_id));
             }
+            PathAttribute::MpReachNlri(mp) => {
+                let (v4, v6) = dump_mp_prefixes(&mp.announced);
+                parts.push(format!(
+                    "14:mp_reach=afi={} safi={} nh={} ll={} v4={} v6={} raw=-",
+                    mp.afi as u16,
+                    mp.safi as u8,
+                    fmt_ip(&mp.next_hop),
+                    fmt_link_local(&mp.link_local_next_hop),
+                    v4,
+                    v6
+                ));
+            }
+            PathAttribute::MpUnreachNlri(mp) => {
+                let (v4, v6) = dump_mp_prefixes(&mp.withdrawn);
+                parts.push(format!(
+                    "15:mp_unreach=afi={} safi={} v4={} v6={} raw=-",
+                    mp.afi as u16, mp.safi as u8, v4, v6
+                ));
+            }
             PathAttribute::Communities(values) => {
                 let mut bytes: Vec<u8> = Vec::new();
                 for v in values {
@@ -141,6 +200,13 @@ fn dump_one(name: &str, as4: bool, bytes: &[u8]) -> String {
             n.subcode,
             hex(&n.data)
         ),
+        Message::RouteRefresh(rr) => format!(
+            "ROUTEREFRESH afi={} subtype={} safi={} orf={}",
+            rr.afi_raw,
+            rr.subtype_raw,
+            rr.safi_raw,
+            if rr.orf.is_some() { 1 } else { 0 }
+        ),
         Message::Update(u) => match u.parse(as4, false, &[]) {
             Ok(p) => format!(
                 "UPDATE withdrawn={} attrs={} nlri={}",
@@ -160,7 +226,6 @@ fn dump_one(name: &str, as4: bool, bytes: &[u8]) -> String {
             ),
             Err(_) => return format!("{name} ERR"),
         },
-        Message::RouteRefresh(_) => return format!("{name} ERR"),
         _ => return format!("{name} ERR"),
     };
     format!("{name} {dump}")

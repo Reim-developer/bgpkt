@@ -4,13 +4,21 @@
 # Usage: run_diff.sh <source-dir> <build-dir>
 #
 # Builds the Rust oracle with cargo and the C driver against the
-# already-built libbgpkt.a in <build-dir>, runs both over
-# vectors.txt (identical accept/reject expected) and
-# vectors_strict.txt (oracle accepts, bgpkt rejects by spec), and
-# diffs the canonical dumps. Any unexplained mismatch fails.
-# When the oracle cannot be built (offline, no cargo registry),
-# prints SKIP and exits 0 so an offline tree stays green; the
-# manual verification run records the real result instead.
+# already-built libbgpkt.a in <build-dir>, runs both over the vector
+# files, and diffs the canonical dumps. Any unexplained mismatch
+# fails. When the oracle cannot be built (offline, no cargo
+# registry), prints SKIP and exits 0 so an offline tree stays green;
+# the manual verification run records the real result instead.
+#
+# Modes:
+# - vectors.txt ("same"): both implementations must agree exactly
+#   (same accept/reject, same canonical dump).
+# - vectors_strict.txt ("strict"): the oracle accepts, bgpkt rejects.
+#   Every line is a deliberate bgpkt-strictness case.
+# - vectors_lenient.txt ("lenient"): the oracle rejects, bgpkt
+#   accepts. Every line is a deliberate bgpkt-lenient case: the
+#   oracle is typed where bgpkt carries raw bytes, or rejects an
+#   optional parameter bgpkt preserves.
 set -u
 
 SRC="$1"
@@ -74,6 +82,30 @@ check() {
             match="$total"
             echo "OK: $file: $match/$total vectors match"
         fi
+    elif [ "$mode" = lenient ]; then
+        # lenient: every line must be "oracle ERR, bgpkt accepts".
+        # A line where the oracle accepts, or bgpkt rejects, fails.
+        : > "$TMP/lenient.out"
+        while IFS='|' read -r o b; do
+            case "$o" in
+                *" ERR") ;;
+                *)
+                    echo "MISMATCH (lenient): oracle accepted: $o" >> "$TMP/lenient.out"
+                    ;;
+            esac
+            case "$b" in
+                *" ERR")
+                    echo "MISMATCH (lenient): bgpkt rejected: $b" >> "$TMP/lenient.out"
+                    ;;
+            esac
+        done < <(paste -d'|' "$TMP/oracle.out" "$TMP/bgpkt.out")
+        if [ -s "$TMP/lenient.out" ]; then
+            echo "FAIL: $file: lenient expectations not met"
+            cat "$TMP/lenient.out"
+            fail=1
+        else
+            echo "OK: $file: $total/$total vectors accepted by bgpkt, rejected by oracle"
+        fi
     else
         # strict: every line must be "oracle accepts, bgpkt ERR".
         # A line where the oracle rejects, or bgpkt accepts, fails.
@@ -106,6 +138,9 @@ check() {
 check "$SRC/tools/differential/vectors.txt" same
 if [ -f "$SRC/tools/differential/vectors_strict.txt" ]; then
     check "$SRC/tools/differential/vectors_strict.txt" strict
+fi
+if [ -f "$SRC/tools/differential/vectors_lenient.txt" ]; then
+    check "$SRC/tools/differential/vectors_lenient.txt" lenient
 fi
 
 exit $fail
