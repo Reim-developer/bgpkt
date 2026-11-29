@@ -240,6 +240,12 @@ bgpkt_error bgpkt_update_set_as_path(bgpkt_msg *msg,
         if (segments[i].count == 0) {
             return BGPKT_ERR_BAD_AS_PATH;
         }
+        if (segments[i].count > 255) {
+            /* The wire stores the count in one byte; a larger
+             * segment would be truncated on encode while the
+             * value bytes still carried every ASN. */
+            return BGPKT_ERR_BAD_AS_PATH;
+        }
         if (segments[i].asns == NULL) {
             return BGPKT_ERR_INVALID;
         }
