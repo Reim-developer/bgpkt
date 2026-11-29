@@ -348,3 +348,84 @@ TEST(Open, BuilderValidation) {
               BGPKT_ERR_INVALID);
     bgpkt_msg_free(msg);
 }
+
+TEST(Open, MultiprotocolCapability) {
+    /* kOpenCaps carries MP-BGP for AFI 1, SAFI 1. */
+    bgpkt_msg *msg = DecodeOk(kOpenCaps, sizeof(kOpenCaps));
+    ASSERT_NE(msg, nullptr);
+    EXPECT_EQ(bgpkt_open_has_mp(msg, 1, 1), 1);
+    EXPECT_EQ(bgpkt_open_has_mp(msg, 2, 1), 0);
+    EXPECT_EQ(bgpkt_open_has_mp(msg, 1, 2), 0);
+    EXPECT_EQ(bgpkt_open_has_mp(nullptr, 1, 1), 0);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Open, MultiprotocolCapabilityReservedByteIgnored) {
+    /* RFC 4760 section 8: the reserved byte SHOULD be set to 0 and
+     * ignored by the receiver. A nonzero reserved byte still decodes,
+     * and the capability still matches its AFI/SAFI. */
+    std::vector<uint8_t> v(kOpenCaps, kOpenCaps + sizeof(kOpenCaps));
+    v[35] = 0xFF; /* reserved byte of the MP capability value */
+    bgpkt_msg *msg = DecodeOk(v.data(), v.size());
+    ASSERT_NE(msg, nullptr);
+    EXPECT_EQ(bgpkt_open_has_mp(msg, 1, 1), 1);
+    const bgpkt_capability *cap = bgpkt_open_capability_at(msg, 0);
+    ASSERT_NE(cap, nullptr);
+    EXPECT_EQ(cap->value[2], 0xFF); /* stored raw, not normalized */
+    bgpkt_msg_free(msg);
+}
+
+TEST(Open, AddCapabilityMp) {
+    bgpkt_msg *msg = nullptr;
+    uint8_t router[4];
+    memset(router, 0, sizeof(router));
+    router[0] = 10;
+    router[3] = 1;
+    ASSERT_EQ(bgpkt_msg_new_open(nullptr, 65001, 180, router, &msg),
+              BGPKT_OK);
+    ASSERT_NE(msg, nullptr);
+    EXPECT_EQ(bgpkt_open_add_capability_mp(msg, 1, 1), BGPKT_OK);
+    EXPECT_EQ(bgpkt_open_add_capability_mp(msg, 2, 1), BGPKT_OK);
+    EXPECT_EQ(bgpkt_open_has_mp(msg, 1, 1), 1);
+    EXPECT_EQ(bgpkt_open_has_mp(msg, 2, 1), 1);
+    EXPECT_EQ(bgpkt_open_has_mp(msg, 1, 2), 0);
+    EXPECT_EQ(bgpkt_open_capability_count(msg), 2u);
+    const bgpkt_capability *cap0 = bgpkt_open_capability_at(msg, 0);
+    ASSERT_NE(cap0, nullptr);
+    EXPECT_EQ(cap0->code, 1);
+    EXPECT_EQ(cap0->len, 4u);
+    EXPECT_EQ(cap0->value[0], 0x00);
+    EXPECT_EQ(cap0->value[1], 0x01);
+    EXPECT_EQ(cap0->value[2], 0x00); /* reserved, written as 0 */
+    EXPECT_EQ(cap0->value[3], 0x01);
+    const bgpkt_capability *cap1 = bgpkt_open_capability_at(msg, 1);
+    ASSERT_NE(cap1, nullptr);
+    EXPECT_EQ(cap1->value[1], 0x02);
+    EXPECT_EQ(cap1->value[3], 0x01);
+    uint8_t *wire = nullptr;
+    size_t wire_len = 0;
+    ASSERT_EQ(bgpkt_encode(msg, nullptr, &wire, &wire_len), BGPKT_OK);
+    ASSERT_NE(wire, nullptr);
+    bgpkt_msg *back = nullptr;
+    bgpkt_decode_error err;
+    memset(&err, 0, sizeof(err));
+    ASSERT_EQ(bgpkt_decode(wire, wire_len, nullptr, &back, &err),
+              BGPKT_OK)
+        << err.message << " at " << err.offset;
+    EXPECT_EQ(bgpkt_open_has_mp(back, 1, 1), 1);
+    EXPECT_EQ(bgpkt_open_has_mp(back, 2, 1), 1);
+    free(wire);
+    bgpkt_msg_free(back);
+    bgpkt_msg_free(msg);
+}
+
+TEST(Open, AddCapabilityMpOnNonOpenIsInvalid) {
+    bgpkt_msg *msg = nullptr;
+    ASSERT_EQ(bgpkt_msg_new_update(nullptr, &msg), BGPKT_OK);
+    ASSERT_NE(msg, nullptr);
+    EXPECT_EQ(bgpkt_open_add_capability_mp(msg, 1, 1),
+              BGPKT_ERR_INVALID);
+    EXPECT_EQ(bgpkt_open_add_capability_as4(msg, 65001),
+              BGPKT_ERR_INVALID);
+    bgpkt_msg_free(msg);
+}

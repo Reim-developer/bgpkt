@@ -72,6 +72,17 @@ bgpkt_error bgpkt_open_add_capability(bgpkt_msg *msg, uint8_t code,
 /* Add the 4-octet AS capability (code 65) with the given AS number. */
 bgpkt_error bgpkt_open_add_capability_as4(bgpkt_msg *msg, uint32_t as4);
 
+/* Add a Multiprotocol Extensions capability (code 1, RFC 4760 section
+ * 8): AFI (2 bytes), reserved byte 0, SAFI (1 byte). A speaker that
+ * supports several <AFI, SAFI> pairs advertises one capability per
+ * pair. */
+bgpkt_error bgpkt_open_add_capability_mp(bgpkt_msg *msg, uint16_t afi,
+                                         uint8_t safi);
+
+/* Nonzero when a Multiprotocol Extensions capability for this
+ * <AFI, SAFI> pair is present. */
+int bgpkt_open_has_mp(const bgpkt_msg *msg, uint16_t afi, uint8_t safi);
+
 #ifdef __cplusplus
 }
 #endif

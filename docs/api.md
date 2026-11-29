@@ -137,6 +137,20 @@ capabilities are length-checked: code 1 (MP-BGP) 4 bytes, code 2
 (Route Refresh) 0, code 65 (4-octet AS) 4, code 128 (Route
 Refresh) 0. Other capabilities accept any length.
 
+```c
+bgpkt_error bgpkt_open_add_capability_mp(bgpkt_msg *msg, uint16_t afi,
+                                         uint8_t safi);
+int bgpkt_open_has_mp(const bgpkt_msg *msg, uint16_t afi, uint8_t safi);
+```
+
+`bgpkt_open_add_capability_mp()` adds a Multiprotocol Extensions
+capability (code 1, RFC 4760 section 8): AFI (2 bytes), reserved
+byte 0, SAFI (1 byte). `bgpkt_open_has_mp()` is nonzero when a
+capability for that `<AFI, SAFI>` pair is present. The reserved
+byte is ignored on receipt (RFC 4760: set to 0, ignored by the
+receiver), so a nonzero reserved byte still decodes and still
+matches; the builder always writes 0.
+
 ## UPDATE
 
 ```c

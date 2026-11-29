@@ -166,3 +166,27 @@ bgpkt_error bgpkt_open_add_capability_as4(bgpkt_msg *msg, uint32_t as4) {
     bgpkt_wr_u32(value, as4);
     return bgpkt_open_add_capability(msg, 65, value, sizeof(value));
 }
+
+bgpkt_error bgpkt_open_add_capability_mp(bgpkt_msg *msg, uint16_t afi,
+                                         uint8_t safi) {
+    uint8_t value[4];
+    bgpkt_wr_u16(value, afi);
+    value[2] = 0; /* reserved: RFC 4760 section 8, set to 0 */
+    value[3] = safi;
+    return bgpkt_open_add_capability(msg, 1, value, sizeof(value));
+}
+
+int bgpkt_open_has_mp(const bgpkt_msg *msg, uint16_t afi, uint8_t safi) {
+    size_t i;
+    if (msg == NULL) {
+        return 0;
+    }
+    for (i = 0; i < msg->cap_count; i++) {
+        if (msg->caps[i].code == 1 && msg->caps[i].len == 4 &&
+            bgpkt_rd_u16(msg->caps[i].value) == afi &&
+            msg->caps[i].value[3] == safi) {
+            return 1;
+        }
+    }
+    return 0;
+}
