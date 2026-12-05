@@ -96,4 +96,4 @@ for the one-command demo: `bgpkt-dump <hex-string>`.
 ## License
 
 Dual-licensed MIT + Apache-2.0. See LICENSE-MIT and
-LICENSE-APACHE.
+LICENSE-APACHE. Attribution notices are in the NOTICE file.
